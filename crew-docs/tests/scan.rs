@@ -636,7 +636,9 @@ fn the_decision_model_is_asked_once_about_new_entries_and_never_again() {
 #[test]
 fn a_decision_model_that_refuses_its_key_is_dropped_and_the_scan_finishes() {
     let fixture = Fixture::task_app();
-    let config = shop(&fixture);
+    let mut config = shop(&fixture);
+    // One question at a time: side by side, each worker may have a question out when the refusal lands.
+    config.workers = 1;
     let (llm, checker) = (fake(), crew_docs::testing::ScriptedChecker::refusing_its_key());
 
     let said = common::scan_checked(&config, &llm, &checker);
