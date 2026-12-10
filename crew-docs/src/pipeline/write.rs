@@ -144,7 +144,7 @@ pub fn write_docs(
 
     // The overview is written from the docs and the feature pages, not from the area pages, so it is
     // asked for while they are being written.
-    let stale = state.overview_stale || state.overview.is_none() || !state.areas_needing_write().is_empty();
+    let stale = state.overview_stale || state.overview.is_none() || !areas_to_write(state).is_empty();
     let request = (stale && !state.entries.is_empty()).then(|| overview_request(state, config));
     let answer = std::thread::scope(|scope| -> Result<_> {
         let call = request.as_ref().map(|request| scope.spawn(move || llm.call(request)));
@@ -797,21 +797,27 @@ fn write_features(state: &mut State, config: &Config, llm: &dyn Llm, progress: P
     Ok(())
 }
 
+/// The areas whose page this run writes: behind what it is written from, grouped, and with prose to
+/// write from. An area whose grouping failed waits for it, and so does one with no doc yet.
+fn areas_to_write(state: &State) -> Vec<String> {
+    let ungrouped = state.areas_needing_grouping();
+
+    state
+        .areas_needing_write()
+        .into_iter()
+        .filter(|slug| !ungrouped.contains(slug) && state.area_members(slug).iter().any(|e| e.what_it_does.is_some()))
+        .collect()
+}
+
 /// Rewrites the page of every area whose features or entries' plain sections changed. One small call
 /// each, from text only; a failure leaves that page for the next run, and so does a failed grouping.
 fn write_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Progress) -> Result<()> {
     let output = config.output.clone();
-    let ungrouped = state.areas_needing_grouping();
     // (area, its name, the call, what the page is written from)
     let mut jobs: Vec<(String, String, LlmRequest, String)> = Vec::new();
 
-    for slug in state.areas_needing_write() {
+    for slug in areas_to_write(state) {
         let name = state.areas[&slug].name.clone();
-
-        if ungrouped.contains(&slug) || state.area_members(&slug).iter().all(|e| e.what_it_does.is_none()) {
-            continue;
-        }
-
         let request = LlmRequest {
             task: Task::Area,
             key: slug.clone(),
@@ -847,8 +853,6 @@ fn write_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Prog
             match result {
                 Ok(summary) => {
                     area.summary = Some(clean_model_text(&summary));
-                    // The page lists features now; paragraphs written per group describe none of them.
-                    area.groups.clear();
                     area.written_from = Some(hash.clone());
                     area.doc = DocStatus::Written;
                     state.overview_stale = true;

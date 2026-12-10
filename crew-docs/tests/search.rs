@@ -294,17 +294,28 @@ fn a_feature_is_found_by_a_word_only_its_page_has() {
 
 #[test]
 fn a_feature_comes_before_its_part_when_both_match() {
-    // The part carries the word in its name and its route, the feature only in its walkthrough.
-    let (fixture, view) = with_feature_page("core/post", "People add tasks.", "Someone can remind the owner of a task.");
+    const PART_NAME: &str = "A way to remind the owner";
+
+    // The part carries the word in its name and its route, the feature only in its walkthrough. The
+    // part's name sorts before the feature's ("POST"), so the names alone would list the part first.
+    let fixture = Fixture::task_app();
+    scan(&fixture.config(&["api"], 1), Some(&fake()));
     let reminders = fixture.owner("reminders.js#remindTask");
+    let mut state = fixture.state();
+    state.entries.get_mut(&reminders).unwrap().name = PART_NAME.into();
+    let feature = state.features.get_mut("core/post").unwrap();
+    feature.what_it_is = Some("People add tasks.".into());
+    feature.how_it_works = Some("Someone can remind the owner of a task.".into());
+    store::save_state(&fixture.output(), &state).unwrap();
+    let view = View::start(fixture.output(), 0).unwrap();
 
     let (_, search) = get(view.port(), "/search?q=remind");
     let results = search["results"].as_array().unwrap();
     let part = results.iter().find(|r| r["id"] == reminders.as_str()).expect("the part matches too");
 
     assert_eq!((&results[0]["id"], &results[0]["kind"]), (&Value::from("core/post"), &Value::from("feature")), "{search}");
-    assert!(results[0]["score"].as_f64().unwrap() >= part["score"].as_f64().unwrap());
-    assert_eq!((&part["kind"], &part["feature_id"], &part["group"], &part["route"]), (&Value::from("part"), &Value::from("core/post"), &Value::from("POST"), &Value::from(format!("/docs/{reminders}"))), "{part}");
+    assert_eq!(results[0]["score"], part["score"], "a tie the names would settle the other way");
+    assert_eq!((&part["name"], &part["kind"], &part["feature_id"], &part["group"], &part["route"]), (&Value::from(PART_NAME), &Value::from("part"), &Value::from("core/post"), &Value::from("POST"), &Value::from(format!("/docs/{reminders}"))), "{part}");
 }
 
 #[test]

@@ -110,10 +110,6 @@ pub struct Area {
     pub slug: String,
     pub name: String,
     pub summary: Option<String>,
-    /// A paragraph per group, as area pages carried before they listed features. Emptied when the
-    /// page is next written.
-    #[serde(default)]
-    pub groups: BTreeMap<String, String>,
     /// Hash of the entry text the summary was written from; a different hash means rewrite it.
     pub written_from: Option<String>,
     #[serde(default)]
@@ -534,10 +530,11 @@ impl State {
             .collect()
     }
 
-    /// Fingerprint of what an area's page is written from: its features with what each is, and its
-    /// entries with the feature each is a part of and what each does.
+    /// Fingerprint of what an area's page is written from: its name, its features with what each is,
+    /// and its entries with their kind, the feature each is a part of and what each does.
     pub fn area_input_hash(&self, area_slug: &str) -> String {
-        let mut text = format!("format {AREA_FORMAT}\n");
+        let name = self.areas.get(area_slug).map(|a| a.name.as_str()).unwrap_or("");
+        let mut text = format!("format {AREA_FORMAT}\n{name}\n");
 
         for feature in self.area_features(area_slug) {
             text.push_str(&feature.name);
@@ -547,10 +544,7 @@ impl State {
         }
 
         for entry in self.area_members(area_slug) {
-            text.push_str(&entry.name);
-            text.push('\t');
-            text.push_str(self.feature_of(entry).map(|f| f.name.as_str()).unwrap_or(""));
-            text.push('\n');
+            let _ = writeln!(text, "{}\t{:?}\t{}", entry.name, entry.kind(), self.feature_of(entry).map(|f| f.name.as_str()).unwrap_or(""));
             text.push_str(entry.what_it_does.as_deref().unwrap_or(""));
             text.push('\n');
         }
@@ -917,6 +911,25 @@ mod tests {
     }
 
     #[test]
+    fn an_area_page_is_stale_when_the_area_is_renamed_or_a_part_changes_kind() {
+        let mut state = grouped();
+        let written_from = state.area_input_hash("bookings");
+
+        for entry in state.entries.values_mut().filter(|e| e.area.as_deref() == Some("Bookings")) {
+            entry.area = Some("BOOKINGS".into());
+        }
+        state.sync_areas();
+
+        assert_eq!(state.areas["bookings"].name, "BOOKINGS");
+        assert_ne!(state.area_input_hash("bookings"), written_from, "the page's prompt names the area");
+
+        let written_from = state.area_input_hash("bookings");
+        state.entries.get_mut("queue").unwrap().kind = Some(EntryKind::System);
+
+        assert_ne!(state.area_input_hash("bookings"), written_from, "the page's prompt says which parts are systems");
+    }
+
+    #[test]
     fn the_second_look_is_owed_to_settled_entries_not_looked_at_and_not_written() {
         let mut state = State::new();
         let entry = |slug: &str| Entry { slug: slug.into(), ..Entry::default() };
@@ -940,6 +953,10 @@ mod tests {
 
         assert_eq!(area.grouped_from, None);
         assert!(!entry.looked);
+
+        let with_groups: Area = serde_json::from_str(r#"{"slug": "core", "name": "Core", "summary": "Kept.", "groups": {"Everyday": "A paragraph."}, "written_from": null}"#).unwrap();
+
+        assert_eq!(with_groups.summary.as_deref(), Some("Kept."), "the paragraphs area pages carried per group are dropped on load");
     }
 
     #[test]

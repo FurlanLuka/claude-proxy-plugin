@@ -495,9 +495,10 @@ mod tests {
     #[test]
     fn a_feature_comes_before_its_part_when_both_match() {
         // The part has the word in its name, the strongest place; the feature only in its walkthrough.
+        // The part's name sorts first, so only the feature's rank on a tie can put the feature above it.
         let state = with_feature(
             state(&[
-                Spec { slug: "booking", name: "Waitlist", what: "The waitlist for a full evening.", ..BLANK },
+                Spec { slug: "booking", name: "A waitlist", what: "The waitlist for a full evening.", ..BLANK },
                 Spec { slug: "tables", name: "Tables", what: "Lists the tables.", ..BLANK },
             ]),
             "Guests reserve a table.",

@@ -162,28 +162,46 @@ fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Resul
 
 /// Takes the second look every new entry gets once, before any doc is written for it. What is owed
 /// a look is kept on the entries, not in this run: a run stopped after drawing boundaries leaves the
-/// look to the next one. Entries already looked at or written are never changed, so a scan that draws
-/// nothing asks nothing. Returns whether anything moved.
+/// look to the next one, and so does a look the decision model stopped answering partway. Entries
+/// already looked at or written are never changed, so a scan that draws nothing asks nothing. Returns
+/// whether anything moved.
 fn take_second_look(state: &mut State, config: &Config, options: &ScanOptions) -> Result<bool> {
     let scope = state.second_look_scope();
-    // One entry alone has nothing to be compared with.
-    let moved = scope.len() >= 2 && look_again(state, config, options, &scope)?;
 
-    for slug in &scope {
-        if let Some(entry) = state.entries.get_mut(slug) {
-            entry.looked = true;
+    // One entry alone has nothing to be compared with.
+    let look = match scope.len() >= MIN_ENTRIES_TO_COMPARE {
+        true => look_again(state, config, options, &scope)?,
+        false => Look { moved: false, finished: true },
+    };
+
+    if look.finished {
+        for slug in &scope {
+            if let Some(entry) = state.entries.get_mut(slug) {
+                entry.looked = true;
+            }
         }
     }
 
-    Ok(moved)
+    Ok(look.moved)
+}
+
+/// Fewest entries a second look can be taken at.
+const MIN_ENTRIES_TO_COMPARE: usize = 2;
+
+struct Look {
+    /// A file changed entry or two entries became one.
+    moved: bool,
+    /// Every question was asked. Without a decision model the folder rule always runs to the end.
+    finished: bool,
 }
 
 /// Checks the entries in `scope`: a file that reads as another entry's is moved, and two entries that
-/// read as one are merged. Returns whether anything moved.
-fn look_again(state: &mut State, config: &Config, options: &ScanOptions, scope: &BTreeSet<String>) -> Result<bool> {
+/// read as one are merged.
+fn look_again(state: &mut State, config: &Config, options: &ScanOptions, scope: &BTreeSet<String>) -> Result<Look> {
     set_step(state, STEP_BOUNDARIES, None);
     set_phase(&config.output, state, "taking a second look at the boundaries")?;
     let report = second_look::look(state, options.checker, Some(scope), config.workers);
+    let finished = report.stopped.is_none();
     info!(
         with_checker = options.checker.is_some(),
         questions = report.questions,
@@ -199,13 +217,13 @@ fn look_again(state: &mut State, config: &Config, options: &ScanOptions, scope: 
     }
 
     if report.moves.is_empty() && report.merges.is_empty() {
-        return Ok(false);
+        return Ok(Look { moved: false, finished });
     }
 
     second_look::apply_to_map(state, &report, &config.output)?;
 
     (options.progress)(&format!("second look: moved {} files, merged {} pairs of entries", report.moves.len(), report.merges.len()));
-    Ok(true)
+    Ok(Look { moved: true, finished })
 }
 
 /// Fewest entries an area is assumed to hold when pricing a sorting that may add areas.
@@ -240,13 +258,29 @@ fn areas_guess(state: &State, entries: usize) -> usize {
     state.areas.len().max(entries.div_ceil(ENTRIES_PER_AREA_GUESS).min(MAX_AREAS_GUESS)).max(1)
 }
 
+/// What follows a sorting of `entries` entries into areas, at its most: every area grouped again and
+/// a feature page for every entry.
+fn sorted_tail(state: &State, entries: usize) -> cost::Tail {
+    let areas = areas_guess(state, entries);
+
+    cost::Tail { sort_entries: true, entries, group_areas: areas, feature_pages: entries, areas }
+}
+
 /// What the writing after the `pending` docs will take, counted before any of it runs. It leans high
-/// where the answer depends on a call not made yet: an entry with no area can land in any of them and
-/// may get a feature of its own, and a grouping decides how many feature pages its area has.
+/// where the answer depends on a call not made yet: a sorting can move any entry to any area, so when
+/// one is due every area may be grouped again and every part may end up a feature of its own, and a
+/// grouping decides how many feature pages its area has.
 fn write_tail(state: &State, pending: &[&String]) -> cost::Tail {
     let pending: Vec<&Entry> = pending.iter().filter_map(|slug| state.entries.get(*slug)).collect();
     let entries = state.entries.len();
-    let unplaced = state.settled_entries().filter(|e| e.area.is_none()).count();
+    let settled = pending.is_empty() && !state.needs_taxonomy();
+    // An entry with no area is sorted as soon as it has prose.
+    let sorting_due = state.needs_taxonomy() || state.settled_entries().any(|e| e.area.is_none());
+
+    if sorting_due {
+        return sorted_tail(state, entries);
+    }
+
     // An entry's first prose gives its area something new to group by.
     let first_prose = pending.iter().filter(|e| e.what_it_does.is_none()).filter_map(|e| e.area.as_deref().map(slugify));
     let regroup: BTreeSet<String> = state.areas_needing_grouping().into_iter().chain(first_prose).collect();
@@ -258,14 +292,13 @@ fn write_tail(state: &State, pending: &[&String]) -> cost::Tail {
         .chain(rewritten)
         .filter(|id| state.features.get(id).is_some_and(|f| !regroup.contains(&f.area)))
         .collect();
-    let settled = pending.is_empty() && !state.needs_taxonomy();
 
     cost::Tail {
         sort_entries: !settled,
         entries,
-        group_areas: (regroup.len() + unplaced).min(areas_guess(state, entries)),
-        feature_pages: pages.len() + regrouped_pages + unplaced,
-        // A doc written or a new sorting can change any area's page, and a sorting can add areas.
+        group_areas: regroup.len(),
+        feature_pages: pages.len() + regrouped_pages,
+        // A doc written can change any area's page.
         areas: match settled {
             true => state.areas_needing_write().into_iter().chain(regroup).collect::<BTreeSet<String>>().len(),
             false => areas_guess(state, entries),
@@ -585,13 +618,11 @@ fn check_lead_cost(
         .map(|(slug, added)| state.units_of(slug).map(|u| u64::from(u.lines)).sum::<u64>() + added)
         .collect();
     let entries = state.entries.len() + docs.len();
-    // Each new doc is an entry with no area yet, counted as `write_tail` will count it.
-    let tail = cost::Tail {
-        sort_entries: true,
-        entries,
-        group_areas: docs.len().min(areas_guess(state, entries)),
-        feature_pages: docs.len(),
-        areas: areas_guess(state, entries),
+    // Each new doc is an entry with no area yet, so the sorting is due, counted as `write_tail` will
+    // count it. Groups that become no doc leave the features as they are.
+    let tail = match docs.is_empty() {
+        true => cost::Tail { group_areas: 0, feature_pages: 0, ..sorted_tail(state, entries) },
+        false => sorted_tail(state, entries),
     };
     let dollars = cost::lead_cost(&config.models, prompt_chars, open.len())
         + cost::writer_cost(&config.models, docs.iter().copied())
@@ -794,7 +825,16 @@ mod tests {
         state.entries.get_mut("queue").unwrap().area = None;
         state.taxonomy_from = Some(state.taxonomy_input_hash());
 
-        // The area it left is regrouped, and so is the one it lands in, with a page for its feature.
-        assert_eq!(tail(&state), cost::Tail { sort_entries: true, entries: 4, group_areas: 2, feature_pages: 2, areas: 2 });
+        // It can land in any area and change the features of the one it left and the one it joins.
+        assert_eq!(tail(&state), cost::Tail { sort_entries: true, entries: 4, group_areas: 2, feature_pages: 4, areas: 2 });
+    }
+
+    #[test]
+    fn a_sorting_that_is_due_prices_every_area_as_regrouped_and_a_page_for_every_part() {
+        let mut state = current();
+        state.taxonomy_from = Some("another entry list".into());
+
+        assert!(state.areas_needing_grouping().is_empty() && state.features_needing_write().is_empty());
+        assert_eq!(tail(&state), cost::Tail { sort_entries: true, entries: 4, group_areas: 2, feature_pages: 4, areas: 2 });
     }
 }

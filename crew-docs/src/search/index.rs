@@ -65,7 +65,7 @@ impl DocKind {
 pub enum Section {
     /// "What it does", or an area's or the overview's summary.
     What,
-    /// The plain walkthrough, or an area's group descriptions, or how the overview's parts connect.
+    /// The plain walkthrough, or how the overview's parts connect.
     HowItWorks,
     /// A feature page's rules, one passage per bullet.
     WorthKnowing,
@@ -147,7 +147,8 @@ pub struct Doc {
     pub kind: DocKind,
     pub area_id: String,
     pub area_name: String,
-    /// An entry's feature name, or "Other" when it has none. Empty for other kinds.
+    /// The name of the feature an entry is a part of, or "Other" while its area has not been grouped.
+    /// Empty for other kinds.
     pub group: String,
     /// The id of the feature an entry is a part of, when its area has been grouped.
     pub feature_id: Option<String>,
@@ -320,10 +321,6 @@ impl Index {
             let mut passages = Vec::new();
             push_passage(&mut passages, Section::What, None, None, area.summary.as_deref().unwrap_or(""), WHAT_WEIGHT);
 
-            for (part, (group, text)) in area.groups.iter().enumerate() {
-                push_passage(&mut passages, Section::HowItWorks, Some(group.clone()), Some(part), text, HOW_WEIGHT);
-            }
-
             self.docs.push(Doc {
                 id: area.slug.clone(),
                 name: area.name.clone(),
@@ -351,7 +348,8 @@ fn entry_doc(state: &State, entry: &Entry) -> Doc {
         Some(name) => (slugify(name), state.areas.get(&slugify(name)).map_or(name.clone(), |a| a.name.clone())),
         None => (OTHER_AREA.to_string(), OTHER_NAME.to_string()),
     };
-    let group = entry.group.clone().unwrap_or_else(|| OTHER_NAME.to_string());
+    let feature = state.feature_of(entry);
+    let group = feature.map_or_else(|| OTHER_NAME.to_string(), |f| f.name.clone());
     let mut passages = Vec::new();
     push_passage(&mut passages, Section::What, None, None, entry.what_it_does.as_deref().unwrap_or(""), WHAT_WEIGHT);
 
@@ -371,7 +369,7 @@ fn entry_doc(state: &State, entry: &Entry) -> Doc {
         area_id,
         area_name,
         group,
-        feature_id: state.feature_of(entry).map(|f| f.id.clone()),
+        feature_id: feature.map(|f| f.id.clone()),
         parts: Vec::new(),
         repos: entry.sources.clone(),
         written: entry.what_it_does.as_deref().is_some_and(|w| !w.trim().is_empty()),
@@ -616,6 +614,26 @@ mod tests {
         assert_eq!(technical.len(), 3);
         assert_eq!(technical[1].text, "```\nfoo()\n\nbar()\n```");
         assert_eq!(walkthrough.len(), 1);
+    }
+
+    #[test]
+    fn an_area_never_grouped_shows_nothing_of_the_sorting_before_features() {
+        let mut state = State::new();
+        state.entries.insert(
+            "queue".into(),
+            Entry { slug: "queue".into(), name: "Queue".into(), area: Some("Bookings".into()), group: Some("Evenings".into()), what_it_does: Some("Keeps the queue.".into()), ..Entry::default() },
+        );
+        let area = r#"{"slug": "bookings", "name": "Bookings", "summary": "Tables and guests.", "groups": {"Evenings": "Walk-ins wait here."}, "written_from": null}"#;
+        state.areas.insert("bookings".into(), serde_json::from_str(area).unwrap());
+
+        let index = Index::build(&state);
+        let part = index.doc("queue").unwrap();
+        let page = index.docs.iter().find(|d| d.kind == DocKind::Area).unwrap();
+
+        assert_eq!((part.group.as_str(), part.feature_id.as_deref()), (OTHER_NAME, None));
+        assert!(!part.place_low.contains("evenings"), "{}", part.place_low);
+        assert_eq!(page.passages.iter().map(|p| p.text.as_str()).collect::<Vec<_>>(), vec!["Tables and guests."]);
+        assert!(!index.mentions("walk-ins"));
     }
 
     #[test]

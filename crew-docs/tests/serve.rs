@@ -273,6 +273,38 @@ fn docs_held_back_by_the_budget_are_written_next_month_with_no_new_code() {
 }
 
 #[test]
+fn a_restart_on_a_map_from_before_features_groups_it_within_the_budget_with_no_new_commit() {
+    let team = Team::new(50.0);
+    let llm = fake();
+    let now = mid_month();
+    team.server(&llm).check(now);
+    forget_features(&team.map());
+    let covered = store::load(&team.map()).unwrap().unwrap().sources[0].last_commit.clone();
+    let spent = store::load(&team.map()).unwrap().unwrap().month_spend(&serve::month_of(now));
+
+    let mut restarted = team.server(&llm);
+    llm.clear_calls();
+    let upgraded = restarted.check(now + 5 * MINUTE_MS);
+    let state = store::load(&team.map()).unwrap().unwrap();
+    let status = restarted.status().lock().unwrap().clone();
+    let asked = tasks(&llm.calls());
+
+    assert_eq!(upgraded, Checked::Ran { written: 0, failed: 0 }, "no part doc is written again");
+    assert!(asked.contains(&Task::Features) && asked.contains(&Task::FeaturePage) && asked.contains(&Task::Area), "{asked:?}");
+    assert!(!asked.iter().any(|t| matches!(t, Task::Lead | Task::Writer | Task::SmallWriter)), "{asked:?}");
+    assert_eq!(state.features.len(), 3);
+    assert!(state.features.values().all(|f| f.doc == DocStatus::Written) && !state.has_unwritten_work());
+    assert_eq!(state.sources[0].last_commit, covered, "the code did not move");
+    assert!(status.last_result.starts_with("updated: 0 docs written, 0 failed, $"), "{}", status.last_result);
+    assert!(status.month_spend > spent && status.month_spend < 50.0, "the monthly budget is the consent: {status:?}");
+    assert!(git_out(&team.map(), &["show", "--name-only", "--format=", "HEAD"]).lines().any(|f| f.starts_with("areas/core/")));
+
+    llm.clear_calls();
+    assert_eq!(restarted.check(now + 10 * MINUTE_MS), Checked::Skipped);
+    assert!(llm.calls().is_empty());
+}
+
+#[test]
 fn a_doc_the_model_always_fails_is_not_paid_for_every_check() {
     let team = Team::new(50.0);
     let llm = fake();

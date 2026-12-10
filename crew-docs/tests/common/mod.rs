@@ -138,3 +138,29 @@ pub fn fake() -> ScriptedLlm {
 pub fn path_text(path: &Path) -> String {
     std::fs::read_to_string(path).unwrap()
 }
+
+/// Turns a scanned map into what a version before features left: areas never grouped, no feature
+/// or page of one, each part under the group the old sorting gave it, and area pages in an older format.
+pub fn forget_features(output: &Path) {
+    let mut state = store::load(output).unwrap().expect("a saved map");
+    let areas: Vec<String> = state.areas.keys().cloned().collect();
+    state.features.clear();
+
+    for area in state.areas.values_mut() {
+        area.grouped_from = None;
+        area.written_from = Some("the page's older format".into());
+    }
+
+    for entry in state.entries.values_mut() {
+        entry.group = Some(OLD_GROUP.into());
+    }
+
+    store::save_state(output, &state).unwrap();
+
+    for area in areas {
+        std::fs::remove_dir_all(output.join("areas").join(area)).unwrap();
+    }
+}
+
+/// The group every part carries after [`forget_features`].
+pub const OLD_GROUP: &str = "An old group";

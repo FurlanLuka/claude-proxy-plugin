@@ -1,5 +1,7 @@
 mod common;
 
+use std::collections::BTreeSet;
+
 use common::*;
 use crew_docs::agents::llm::{LlmError, Task};
 use crew_docs::map::model::{DocStatus, EntryKind, UnitState};
@@ -652,6 +654,45 @@ fn a_decision_model_that_refuses_its_key_is_dropped_and_the_scan_finishes() {
 }
 
 #[test]
+fn a_second_look_the_decision_model_cut_short_is_taken_again_only_at_entries_still_without_a_doc() {
+    let fixture = Fixture::task_app();
+    let mut config = shop(&fixture);
+    config.workers = 1;
+    let (billing, orders, receipt) = ("billing/invoice.js#createInvoice", "orders/place.js#placeOrder", "billing/receipt.js#formatReceipt");
+    // Two docs fail on the first scan, so two entries are still unwritten on the second.
+    let probe = Fixture::task_app();
+    scan(&shop(&probe), Some(&fake()));
+    let unwritten = [probe.owner(billing), probe.owner(orders)];
+    let llm = fake();
+
+    for slug in &unwritten {
+        llm.fail(Task::Writer, slug, vec![Failure::Error(LlmError::Refused("x".into())); 2]);
+    }
+
+    common::scan_checked(&config, &llm, &crew_docs::testing::ScriptedChecker::refusing_its_key());
+    let state = fixture.state();
+
+    assert!(state.entries.values().all(|e| !e.looked), "a look that stopped partway is not a look taken");
+    assert!(unwritten.iter().all(|slug| state.entries[slug].doc == DocStatus::Failed));
+    assert_eq!(fixture.owner(receipt), fixture.owner(orders));
+
+    let checker = crew_docs::testing::ScriptedChecker::new();
+    common::scan_checked(&config, &llm, &checker);
+    let asked = checker.asked();
+    let state = fixture.state();
+
+    assert!(asked > 0, "the two entries with no doc are looked at again");
+    assert_eq!(fixture.owner(receipt), fixture.owner(billing));
+    assert!(state.entries.values().all(|e| e.doc == DocStatus::Written));
+    // A doc written in the scan whose look stopped stands: its entry is never asked about.
+    assert_eq!(state.entries.values().filter(|e| e.looked).map(|e| &e.slug).collect::<BTreeSet<_>>(), unwritten.iter().collect());
+
+    common::scan_checked(&config, &llm, &checker);
+
+    assert_eq!(checker.asked(), asked);
+}
+
+#[test]
 fn a_route_file_goes_to_the_entry_most_of_its_handlers_belong_to() {
     let fixture = Fixture::task_app();
     scan(&fixture.config(&["api"], 3), Some(&fake()));
@@ -886,6 +927,30 @@ fn an_area_whose_first_grouping_fails_twice_gets_no_page_until_the_next_run_grou
     assert!(!fixture.state().has_unwritten_work());
 }
 
+#[test]
+fn an_area_whose_grouping_keeps_failing_is_not_charged_an_overview_on_every_scan() {
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let llm = fake();
+    llm.fail(Task::Features, "core", vec![Failure::BadAnswer; 4]);
+    scan(&config, Some(&llm));
+
+    assert_eq!(keys(&llm, Task::Overview), vec!["overview"], "the docs are new");
+
+    llm.clear_calls();
+    scan(&config, Some(&llm));
+
+    assert_eq!(keys(&llm, Task::Features), vec!["core", "core"], "the grouping is tried again");
+    assert_eq!(llm.calls().len(), 2, "no area page is written, so nothing the overview shows changed: {:?}", tasks(&llm.calls()));
+
+    llm.clear_calls();
+    scan(&config, Some(&llm));
+
+    assert_eq!(keys(&llm, Task::Area), vec!["core"]);
+    assert_eq!(keys(&llm, Task::Overview), vec!["overview"], "the features are new");
+    assert!(!fixture.state().has_unwritten_work());
+}
+
 /// A second commit for the task app: an invoices feature of its own.
 const INVOICES: &[(&str, &str)] = &[
     (
@@ -936,6 +1001,67 @@ fn a_regrouping_that_fails_twice_keeps_the_features_the_area_had() {
     assert_eq!(fixture.state().entries[&invoices].group.as_deref(), Some("POST"));
     assert_eq!(keys(&llm, Task::FeaturePage), vec!["core/post"], "only the feature that gained a part");
     assert!(!fixture.state().has_unwritten_work());
+}
+
+#[test]
+fn a_regrouping_that_renames_a_feature_moves_its_page_and_leaves_nothing_under_the_old_name() {
+    const RENAMED: &str = "Tasks and reminders";
+
+    // The grouping the script gives once the invoices are in, with its "POST" feature under a new name.
+    let probe = Fixture::task_app();
+    let probe_config = probe.config(&["api"], 3);
+    scan(&probe_config, Some(&fake()));
+    probe.commit("api", INVOICES);
+    scan(&probe_config, Some(&fake()));
+    let mut parts: std::collections::BTreeMap<String, Vec<String>> = Default::default();
+
+    for entry in probe.state().entries.values() {
+        let name = match entry.group.as_deref() {
+            Some("POST") => RENAMED,
+            Some(other) => other,
+            None => panic!("{} is in no feature", entry.slug),
+        };
+        parts.entry(name.to_string()).or_default().push(entry.slug.clone());
+    }
+
+    let features: Vec<serde_json::Value> = parts.iter().map(|(name, parts)| serde_json::json!({ "name": name, "parts": parts })).collect();
+
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let llm = fake();
+    scan(&config, Some(&llm));
+    let old_page = fixture.output().join("areas/core/post.md");
+    assert!(old_page.exists() && fixture.state().features.contains_key("core/post"));
+    llm.clear_calls();
+    llm.fail(Task::Features, "core", vec![Failure::Reply(serde_json::json!({ "features": features }))]);
+
+    fixture.commit("api", INVOICES);
+    scan(&config, Some(&llm));
+    let state = fixture.state();
+    let members: Vec<String> = state.feature_members("core/tasks-and-reminders").iter().map(|e| e.slug.clone()).collect();
+
+    assert_eq!(keys(&llm, Task::Features), vec!["core"], "the answer was taken as given");
+    assert_eq!(state.features.keys().collect::<Vec<_>>(), vec!["core/get", "core/lib", "core/tasks-and-reminders"]);
+    assert_eq!(members.len(), 3, "{members:?}");
+    assert!(!old_page.exists(), "the page under the old name is gone");
+    assert_eq!(feature_pages(&fixture, "core").iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>(), vec!["get.md", "lib.md", "tasks-and-reminders.md"]);
+    assert!(path_text(&fixture.output().join("areas/core/tasks-and-reminders.md")).contains(&ScriptedLlm::marker("core/tasks-and-reminders")));
+    assert_eq!(keys(&llm, Task::FeaturePage), vec!["core/tasks-and-reminders"], "the features that kept their name and parts keep their page");
+    assert_eq!(state.features["core/tasks-and-reminders"].doc, DocStatus::Written);
+    assert!(state.entries.values().all(|e| e.group.as_deref() != Some("POST")));
+
+    for slug in &members {
+        let part = path_text(&fixture.output().join(format!("features/{slug}.md")));
+        assert!(part.contains(&format!("part of [{RENAMED}](../areas/core/tasks-and-reminders.md)")), "{part}");
+    }
+
+    for page in ["overview.md", "areas/core.md"] {
+        let text = path_text(&fixture.output().join(page));
+        assert!(text.contains("tasks-and-reminders.md") && !text.contains("post.md"), "{page}: {text}");
+    }
+
+    assert!(!std::fs::read_to_string(fixture.output().join("state.json")).unwrap().contains("core/post"));
+    assert!(!state.has_unwritten_work());
 }
 
 /// An area answer: the entries in `tasks` go to "Tasks", every other entry of `state` to "Platform".
@@ -1091,44 +1217,41 @@ fn a_feature_whose_last_part_is_deleted_loses_its_page() {
 
 #[test]
 fn a_map_from_before_features_is_grouped_with_no_doc_pending_and_the_budget_gate_prices_it_first() {
-    use crew_docs::pipeline::cost::{CostGate, SpendRefused};
+    use crew_docs::pipeline::cost::{tail_cost, CostGate, SpendRefused, Tail};
     use crew_docs::pipeline::run::ScanOptions;
 
     let fixture = Fixture::task_app();
     let config = fixture.config(&["api"], 3);
     scan(&config, Some(&fake()));
-    let mut state = fixture.state();
-    state.features.clear();
-    let area = state.areas.get_mut("core").unwrap();
-    area.grouped_from = None;
-    area.written_from = Some("the page's older format".into());
-
-    for entry in state.entries.values_mut() {
-        entry.group = Some("An old group".into());
-    }
-
-    crew_docs::map::store::save_state(&config.output, &state).unwrap();
-    std::fs::remove_dir_all(fixture.output().join("areas/core")).unwrap();
+    forget_features(&config.output);
+    let state = fixture.state();
+    // The area page and the overview fit in what is left; with the grouping and the feature pages
+    // (at least one for every two parts) they do not.
+    let rest = Tail { entries: state.entries.len(), areas: 1, ..Tail::default() };
+    let whole = Tail { group_areas: 1, feature_pages: state.entries.len() / 2, ..rest };
+    let (rest, whole) = (tail_cost(&config.models, &rest), tail_cost(&config.models, &whole));
     let month = &crew_docs::util::today()[..7];
-    let gate = CostGate::budget(state.month_spend(month), month);
+    let gate = CostGate::budget(state.month_spend(month) + (rest + whole) / 2.0, month);
     let llm = fake();
     let quiet = |_: &str| {};
 
     let error = crew_docs::pipeline::scan::run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None, checker: None })
         .unwrap_err();
+    let refused = error.downcast_ref::<SpendRefused>().unwrap_or_else(|| panic!("{error:#}"));
 
-    assert!(error.downcast_ref::<SpendRefused>().is_some(), "{error:#}");
+    assert!(rest < refused.left && refused.left < whole, "{refused:?}");
+    assert!((refused.estimate - whole).abs() < 1e-9, "{refused:?}");
     assert!(llm.calls().is_empty(), "{:?}", tasks(&llm.calls()));
     assert!(fixture.state().run.paused);
 
     scan(&config, Some(&llm));
     let grouping = llm.calls().into_iter().find(|c| c.task == Task::Features).expect("the area is grouped");
 
-    assert!(!grouping.prompt.contains("An old group"), "what the parts carried before was never a feature");
+    assert!(!grouping.prompt.contains(OLD_GROUP), "what the parts carried before was never a feature");
     assert_eq!(keys(&llm, Task::FeaturePage), vec!["core/get", "core/lib", "core/post"]);
     assert_eq!(keys(&llm, Task::Area), vec!["core"]);
     assert!(!tasks(&llm.calls()).iter().any(|t| matches!(t, Task::Lead | Task::Writer | Task::SmallWriter | Task::Taxonomy)), "{:?}", tasks(&llm.calls()));
-    assert!(fixture.state().entries.values().all(|e| e.group.as_deref() != Some("An old group")));
+    assert!(fixture.state().entries.values().all(|e| e.group.as_deref() != Some(OLD_GROUP)));
     assert!(!fixture.state().has_unwritten_work());
 }
 
