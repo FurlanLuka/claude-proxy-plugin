@@ -217,7 +217,7 @@ fn run(cli: Cli) -> Result<bool> {
             }
 
             // Browsing must work on a map nobody may write to; the log is for agents' searches only.
-            if let Err(e) = logging::init(&config.output) {
+            if let Some(e) = logging::init_or_terminal(&config.output) {
                 eprintln!("not logging searches: {e:#}");
             }
 

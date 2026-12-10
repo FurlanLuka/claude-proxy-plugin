@@ -197,10 +197,16 @@ const GENERATED_CLOSE: &str = "<!-- /crew-docs:generated -->";
 /// The doc without its first generated block, the header (kind, area, sources, commit) every doc
 /// shares. Later generated blocks (files, connections) stay: a search may match there.
 fn without_header(text: &str) -> String {
-    let Some(open) = text.find(GENERATED_OPEN) else { return text.to_string() };
-    let Some(close) = text[open..].find(GENERATED_CLOSE) else { return text.to_string() };
+    let header = text.find(GENERATED_OPEN).and_then(|open| {
+        let close = text[open..].find(GENERATED_CLOSE)?;
+        Some((open, open + close + GENERATED_CLOSE.len()))
+    });
+    let rest = match header {
+        Some((start, end)) => format!("{}{}", &text[..start], &text[end..]),
+        None => text.to_string(),
+    };
 
-    format!("{}{}", &text[..open], &text[open + close + GENERATED_CLOSE.len()..])
+    rest.lines().filter(|l| !matches!(l.trim(), GENERATED_OPEN | GENERATED_CLOSE)).collect::<Vec<_>>().join("\n")
 }
 
 fn shorten(text: &str, max: usize) -> String {
@@ -294,6 +300,7 @@ mod tests {
         let hits = search(&docs, "sendinvite", 2);
 
         assert!(hits.iter().all(|h| h.snippet.to_lowercase().contains("sendinvite")), "{hits:?}");
+        assert!(hits.iter().all(|h| !h.snippet.contains("<!--")), "{hits:?}");
     }
 
     #[test]

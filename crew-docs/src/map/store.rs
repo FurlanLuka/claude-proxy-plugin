@@ -56,7 +56,12 @@ const IGNORED: [&str; 3] = ["crew-docs.log", ".crew-docs.lock", "*.tmp-*"];
 /// added to the map's `.gitignore` stay.
 pub fn write_gitignore(output: &Path) -> Result<()> {
     let path = output.join(".gitignore");
-    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let existing = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+        // Rewriting a file that could not be read would lose what is in it.
+        Err(e) => return Err(e).with_context(|| format!("reading {}", path.display())),
+    };
     let missing: Vec<&str> = IGNORED.iter().copied().filter(|entry| !existing.lines().any(|l| l.trim() == *entry)).collect();
 
     if missing.is_empty() {
