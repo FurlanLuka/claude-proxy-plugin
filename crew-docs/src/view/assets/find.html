@@ -1,0 +1,32 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>crew-docs</title>
+  <link rel="stylesheet" href="/find.css">
+  <script src="/find.js" defer></script>
+</head>
+<body>
+<div class="page">
+  <header class="header">
+    <a class="brand" href="#"><span class="logo">c</span><span><b>crew-docs</b><span>Search the codebase</span></span></a>
+    <button class="search-button" id="back-to-search" hidden><svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="m10.6 10.6 3 3" stroke-linecap="round"/></svg><span id="back-text">Search</span><kbd>/</kbd></button>
+  </header>
+
+  <section id="search" class="is-empty">
+    <div class="ask"><h1>Ask the codebase</h1><p id="ask-sub"></p></div>
+    <div class="stick"><label class="field"><svg width="20" height="20" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="7" cy="7" r="4.6"/><path d="m10.6 10.6 3 3" stroke-linecap="round"/></svg>
+      <input id="q" type="search" placeholder="A feature, a rule, a route, a function, a file…" autocomplete="off" autocapitalize="off" spellcheck="false" aria-label="Search the codebase">
+      <button class="clear" id="clear" aria-label="Clear" hidden>✕</button></label></div>
+    <div class="filters" id="filters"></div>
+    <div class="hints" id="hints"></div>
+    <p class="note" id="note" hidden></p>
+    <div class="card results" id="results" hidden></div>
+    <p class="foot" id="foot"></p>
+  </section>
+
+  <div id="view" hidden></div>
+</div>
+</body>
+</html>

@@ -17,6 +17,10 @@ use crate::view::mcp;
 const INDEX_HTML: &str = include_str!("assets/index.html");
 const APP_JS: &str = include_str!("assets/app.js");
 const APP_CSS: &str = include_str!("assets/app.css");
+/// The search page. It lives beside the live scan view until that view is redesigned.
+const FIND_HTML: &str = include_str!("assets/find.html");
+const FIND_JS: &str = include_str!("assets/find.js");
+const FIND_CSS: &str = include_str!("assets/find.css");
 
 /// Tries this many ports after the requested one before giving up.
 const PORT_TRIES: u16 = 20;
@@ -177,6 +181,9 @@ fn respond(mut request: Request, site: &Site) {
             "/" | "/index.html" => (200, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec()),
             "/app.js" => (200, "text/javascript; charset=utf-8", APP_JS.as_bytes().to_vec()),
             "/app.css" => (200, "text/css; charset=utf-8", APP_CSS.as_bytes().to_vec()),
+            "/find" | "/find/" => (200, "text/html; charset=utf-8", FIND_HTML.as_bytes().to_vec()),
+            "/find.js" => (200, "text/javascript; charset=utf-8", FIND_JS.as_bytes().to_vec()),
+            "/find.css" => (200, "text/css; charset=utf-8", FIND_CSS.as_bytes().to_vec()),
             "/state.json" => match std::fs::read(store::state_path(&site.output)) {
                 Ok(bytes) => (200, "application/json", bytes),
                 Err(_) => (404, "application/json", br#"{"error":"no map yet: run crew-docs scan"}"#.to_vec()),
@@ -260,13 +267,16 @@ mod tests {
         assert_eq!(get(port, "/state.json", &host), (200, r#"{"version":1}"#.to_string()));
         assert_eq!(get(port, "/", &format!("localhost:{port}")).0, 200);
         assert_eq!(get(port, "/app.js", &host).0, 200);
+        assert_eq!(get(port, "/find", &host).0, 200);
+        assert_eq!(get(port, "/find.js", &host).0, 200);
+        assert_eq!(get(port, "/find.css", &host).0, 200);
         assert_eq!(get(port, "/../state.json", &host).0, 404);
         assert_eq!(get(port, "/state.json", "evil.example:80").0, 403);
     }
 
     #[test]
     fn assets_never_build_html_from_strings() {
-        for asset in [INDEX_HTML, APP_JS] {
+        for asset in [INDEX_HTML, APP_JS, FIND_HTML, FIND_JS] {
             assert!(!asset.contains("innerHTML"));
             assert!(!asset.contains("outerHTML"));
             assert!(!asset.contains("insertAdjacentHTML"));

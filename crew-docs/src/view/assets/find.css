@@ -174,4 +174,5 @@ body[data-reader="product"] .eng { display: none; }
 }
 
 body { margin: 0; }
+[hidden] { display: none !important; }
 .page { box-sizing: border-box; }
