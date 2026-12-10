@@ -147,7 +147,7 @@ fn plain(status: u16, text: &str) -> Reply {
 fn respond(mut request: Request, site: &Site) {
     let path = request.url().split('?').next().unwrap_or("").to_string();
     let (status, content_type, body): Reply = if !host_allowed(&request, site) {
-        let host = header_value(&request, "Host").unwrap_or("").to_string();
+        let host: String = header_value(&request, "Host").unwrap_or("").chars().take(100).collect();
         warn!(host, "refused a request for a host name not in server.hosts");
         plain(403, &format!("unknown host {host:?}: add it to \"server\": {{ \"hosts\": [...] }} in crew-docs.json"))
     } else if path == "/mcp" {

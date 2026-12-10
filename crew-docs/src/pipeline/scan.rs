@@ -165,8 +165,11 @@ fn check_write_cost(state: &State, config: &Config, options: &ScanOptions) -> Re
     let tail = cost::Tail {
         sort_entries: !pending.is_empty() || state.needs_taxonomy(),
         entries: state.entries.len(),
-        // A doc written changes its area's page; at most every area is rewritten.
-        areas: if pending.is_empty() { state.areas_needing_write().len() } else { state.areas.len().max(1) },
+        // A doc written or a new sorting can change any area's page; at most every area is rewritten.
+        areas: match pending.is_empty() && !state.needs_taxonomy() {
+            true => state.areas_needing_write().len(),
+            false => state.areas.len().max(1),
+        },
     };
     let dollars = cost::writer_cost(&config.models, lines) + cost::tail_cost(&config.models, &tail);
     let what = match pending.len() {

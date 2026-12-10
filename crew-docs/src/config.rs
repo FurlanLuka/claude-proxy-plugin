@@ -205,7 +205,7 @@ pub fn check_serve(cwd: &Path, explicit: Option<&Path>) -> Result<f64> {
         }
     }
 
-    match raw.server.and_then(|s| s.monthly_budget_dollars) {
+    match server_from_raw(raw.server)?.monthly_budget {
         Some(budget) => Ok(budget),
         None => bail!("serve spends without anyone watching: set \"server\": {{ \"monthly_budget_dollars\": … }} in {CONFIG_FILE}"),
     }
@@ -562,6 +562,8 @@ mod tests {
             (r#"{"sources": [{"path": "api"}], "server": {"monthly_budget_dollars": 10}}"#, "no \"url\""),
             (r#"{"sources": [{"path": "../work", "url": "git@host:acme/api.git"}], "server": {"monthly_budget_dollars": 10}}"#, "has a \"path\""),
             (r#"{"sources": [{"url": "git@host:acme/api.git"}]}"#, "monthly_budget_dollars"),
+            (r#"{"sources": [{"url": "git@host:acme/api.git"}], "server": {"monthly_budget_dollars": -1}}"#, "above 0"),
+            (r#"{"sources": [{"url": "git@host:acme/api.git"}], "server": {"monthly_budget_dollars": 5, "listen": "nowhere"}}"#, "server.listen"),
         ];
 
         for (json, expected) in cases {

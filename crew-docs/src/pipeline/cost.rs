@@ -62,7 +62,11 @@ pub fn lead_cost(models: &Models, prompt_chars: usize, candidates: usize) -> f64
     let chunks = prompt_chars.div_ceil(lead::CHUNK_CHARS).max(1) as f64;
     let input = prompt_chars as f64 / CHARS_PER_TOKEN + chunks * lead::SYSTEM.len() as f64;
     let output = candidates as f64 * LEAD_OUTPUT_PER_CANDIDATE;
-    let reconcile = dollars(&models.lead, RECONCILE_INPUT_TOKENS, RECONCILE_OUTPUT_TOKENS);
+    // The join step runs only when the groups were decided in more than one part.
+    let reconcile = match chunks > 1.0 {
+        true => dollars(&models.lead, RECONCILE_INPUT_TOKENS, RECONCILE_OUTPUT_TOKENS),
+        false => 0.0,
+    };
 
     (dollars(&models.lead, input, output) + reconcile) * RETRY_FACTOR
 }
@@ -344,7 +348,10 @@ mod tests {
     fn the_join_step_and_renames_are_priced() {
         let models = Models::default();
 
-        assert!(lead_cost(&models, 0, 0) > 0.0);
+        let one_part = lead_cost(&models, lead::CHUNK_CHARS, 10);
+        let two_parts = lead_cost(&models, lead::CHUNK_CHARS + 1, 10);
+
+        assert!(two_parts - one_part > dollars(&models.lead, RECONCILE_INPUT_TOKENS, RECONCILE_OUTPUT_TOKENS));
         assert_eq!(rename_cost(&models, 0), 0.0);
         assert!(rename_cost(&models, 3) > rename_cost(&models, 1));
     }

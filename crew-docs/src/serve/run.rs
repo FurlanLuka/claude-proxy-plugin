@@ -44,6 +44,8 @@ pub struct Server<'a> {
     status: SharedStatus,
     last_attempt: Option<Attempt>,
     paused_in: Option<String>,
+    /// The heads of the check in progress, so a check that panics is remembered against them.
+    checking_heads: Vec<Head>,
 }
 
 /// What one check did, for the loop's log and for tests.
@@ -65,7 +67,7 @@ impl<'a> Server<'a> {
             ..ServerStatus::default()
         });
 
-        Self { config, budget, llm, status, last_attempt: None, paused_in: None }
+        Self { config, budget, llm, status, last_attempt: None, paused_in: None, checking_heads: Vec::new() }
     }
 
     pub fn status(&self) -> SharedStatus {
@@ -84,7 +86,8 @@ impl<'a> Server<'a> {
                 Ok(checked) => info!(?checked, "check done"),
                 Err(_) => {
                     error!("a check panicked; trying again at the next one");
-                    self.last_attempt = Some(Attempt { at_ms: now, heads: Vec::new(), failed: true, progress: false });
+                    let heads = std::mem::take(&mut self.checking_heads);
+                    self.last_attempt = Some(Attempt { at_ms: now, heads, failed: true, progress: false });
                     self.update(|s| {
                         s.checking = false;
                         s.last_result = "the last check crashed".into();
@@ -127,6 +130,7 @@ impl<'a> Server<'a> {
             Some(heads) => heads,
             None => return Checked::FetchFailed,
         };
+        self.checking_heads = heads.clone();
 
         // A run killed before its commit leaves its work in the folder: save it before anything else.
         self.publish("Save docs left by an interrupted run");
@@ -182,10 +186,12 @@ impl<'a> Server<'a> {
     }
 
     /// Every source's head after fetching. A source that cannot be fetched keeps the head its clone
-    /// already has, so the others still update; `None` only when none could be fetched.
+    /// already has, so the others still update; `None` when a source has no head at all (a scan would
+    /// fail on it) or none could be fetched.
     fn fetch(&mut self) -> Option<Vec<Head>> {
         let mut heads = Vec::new();
         let mut failures = Vec::new();
+        let mut missing = 0;
 
         for source in &self.config.sources {
             let fetched = git::fetch_branch(&source.path, &source.branch, git::NETWORK_TIMEOUT)
@@ -197,24 +203,26 @@ impl<'a> Server<'a> {
                     warn!(source = %source.name, error = %format!("{e:#}"), "fetch failed; this source keeps its last head");
                     failures.push(format!("{e:#}"));
 
-                    if let Ok(commit) = git::resolve_commit(&source.path, &source.branch) {
-                        heads.push(Head { source: source.name.clone(), commit });
+                    match git::resolve_commit(&source.path, &source.branch) {
+                        Ok(commit) => heads.push(Head { source: source.name.clone(), commit }),
+                        Err(_) => missing += 1,
                     }
                 }
             }
         }
 
         let fetch_error = (!failures.is_empty()).then(|| failures.join("; "));
-        let all_failed = failures.len() == self.config.sources.len();
+        let blocked = failures.len() == self.config.sources.len() || missing > 0;
         self.update(|s| {
-            s.fetch_error = fetch_error;
+            s.fetch_error = fetch_error.clone();
 
-            if all_failed {
+            if blocked {
                 s.last_result = "could not fetch the repos".into();
+                s.last_error = fetch_error;
             }
         });
 
-        (!all_failed).then_some(heads)
+        (!blocked).then_some(heads)
     }
 
     fn run_scan(&mut self, now_ms: u64, month: &str, heads: Vec<Head>) -> Checked {

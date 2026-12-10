@@ -639,3 +639,27 @@ fn with_nothing_left_in_the_budget_even_the_overview_is_not_written() {
     assert!(error.downcast_ref::<SpendRefused>().is_some(), "{error:#}");
     assert!(!tasks(&llm.calls()).contains(&Task::Overview));
 }
+
+#[test]
+fn with_nothing_left_in_the_budget_renamed_code_is_not_asked_about() {
+    use crew_docs::pipeline::cost::{CostGate, SpendRefused};
+    use crew_docs::pipeline::run::ScanOptions;
+
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 1);
+    scan(&config, Some(&fake()));
+    fixture.commit(
+        "api",
+        &[("reminders.js", "function remindTask() {\n  const due = findDueTasks()\n  sendEmail(due)\n  log()\n}\n\nfunction findDueTasks() {\n  return db() || []\n}\n")],
+    );
+    let month = &crew_docs::util::today()[..7];
+    let gate = CostGate::budget(fixture.state().month_spend(month), month);
+    let llm = fake();
+    let quiet = |_: &str| {};
+
+    let error = crew_docs::pipeline::scan::run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None })
+        .unwrap_err();
+
+    assert!(error.downcast_ref::<SpendRefused>().is_some(), "{error:#}");
+    assert!(llm.calls().is_empty(), "{:?}", tasks(&llm.calls()));
+}
