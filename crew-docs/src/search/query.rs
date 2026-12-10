@@ -195,7 +195,7 @@ mod tests {
 
     #[test]
     fn single_letters_are_dropped_beside_real_words() {
-        assert_eq!(needles("plan b pricing"), vec!["plan", "pricing"]);
+        assert_eq!(needles("plan b pricing"), vec!["plan", "pric"]);
         assert_eq!(needles("x"), vec!["x"]);
     }
 

@@ -151,8 +151,13 @@ fn term_score(index: &Index, doc: &Doc, term: &Term) -> f64 {
     }
 
     for passage in &doc.passages {
-        let found = passage.low.find(needle).map(|at| whole_word(&passage.low, at)).or_else(|| passage.split.contains(needle).then_some(true));
-        let Some(whole) = found else { continue };
+        // A whole word in the text, or in an identifier read as words (`startEscalation`), counts in full.
+        let in_text = passage.low.find(needle).map(|at| whole_word(&passage.low, at));
+        let in_words = passage.split.find(needle).map(|at| whole_word(&passage.split, at));
+        let whole = match (in_text, in_words) {
+            (None, None) => continue,
+            (text, words) => text.unwrap_or(false) || words.unwrap_or(false),
+        };
         let in_heading = passage.heading.as_ref().is_some_and(|h| h.to_lowercase().contains(needle));
         let weight = passage.weight * if whole { 1.0 } else { PART_WORD } + bonus(in_heading, HEADING_BONUS);
 

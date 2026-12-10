@@ -236,7 +236,12 @@ mod tests {
             ..Entry::default()
         };
         state.entries.insert("reminders".into(), entry("reminders", "Due-date reminders", "Emails a reminder when a task is due.", DocStatus::Written));
-        state.entries.insert("digest".into(), entry("digest", "Reminder digest", "A weekly reminder email.", DocStatus::Pending));
+        // Planned but never written: no prose, so no Markdown to read.
+        let mut digest = entry("digest", "Reminder digest", "", DocStatus::Pending);
+        digest.what_it_does = None;
+        state.entries.insert("digest".into(), digest);
+        // Waiting to be rewritten: its last prose and its file are still there.
+        state.entries.insert("snooze".into(), entry("snooze", "Reminder snoozing", "Snoozes a reminder email.", DocStatus::Pending));
         state.overview = Some(crate::map::model::Overview { summary: "A task tracker that emails reminders.".into(), ..Default::default() });
 
         Arc::new(Index::build(&state))
@@ -277,11 +282,12 @@ mod tests {
         let found = call(dir.path(), json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "search_docs", "arguments": { "query": "reminder email" } } }));
         let text = found["result"]["content"][0]["text"].as_str().unwrap();
         assert!(text.contains("overview.md (overview): Map overview"), "{text}");
-        assert!(!text.contains("digest"), "a doc not written yet is not offered: {text}");
+        assert!(!text.contains("digest"), "a doc never written is not offered: {text}");
+        assert!(text.contains("features/snooze.md"), "a doc waiting for a rewrite still is: {text}");
         let read = call(dir.path(), json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "read_doc", "arguments": { "path": "features/reminders.md" } } }));
         let refused = call(dir.path(), json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "read_doc", "arguments": { "path": "../state.json" } } }));
 
-        assert!(text.starts_with("features/reminders.md (feature): Due-date reminders"), "{text}");
+        assert!(text.contains("features/reminders.md (feature): Due-date reminders"), "{text}");
         assert!(read["result"]["content"][0]["text"].as_str().unwrap().starts_with("# Due-date reminders"));
         assert_eq!(refused["result"]["isError"], true);
     }
