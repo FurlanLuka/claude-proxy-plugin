@@ -1,0 +1,167 @@
+//! Rough dollar estimates for the model calls a scan is about to make, and the gate that asks before
+//! spending them. Estimates lean high: a surprise should be a smaller bill, not a bigger one.
+
+use std::sync::Mutex;
+
+use anyhow::{bail, Result};
+
+use crate::agents::{lead, writer};
+use crate::config::Models;
+
+/// Characters per token for code and JSON; on the low side, so token counts come out high.
+const CHARS_PER_TOKEN: f64 = 3.5;
+/// Characters per line of code, for sizing code we only know by line count.
+const CHARS_PER_LINE: f64 = 40.0;
+/// Lead output per candidate, thinking included.
+const LEAD_OUTPUT_PER_CANDIDATE: f64 = 150.0;
+/// Prompt text a writer call carries besides the code: instructions, used systems, neighbours.
+const WRITER_OVERHEAD_TOKENS: f64 = 2_500.0;
+const WRITER_OUTPUT_TOKENS: f64 = 1_800.0;
+const OVERVIEW_INPUT_TOKENS: f64 = 8_000.0;
+const OVERVIEW_OUTPUT_TOKENS: f64 = 2_000.0;
+/// A retry resends the prompt with the errors; about one call in ten needs one.
+const RETRY_FACTOR: f64 = 1.1;
+/// A later estimate this far over what was approved still counts as approved.
+const APPROVAL_SLACK: f64 = 1.25;
+
+/// Dollars per million tokens, input then output. Unknown models are priced like the dearest one.
+pub fn price(model: &str) -> (f64, f64) {
+    let model = model.to_ascii_lowercase();
+
+    if model.contains("haiku") {
+        (0.10, 0.50)
+    } else if model.contains("sonnet") {
+        (2.0, 10.0)
+    } else {
+        (4.0, 20.0)
+    }
+}
+
+fn dollars(model: &str, input_tokens: f64, output_tokens: f64) -> f64 {
+    let (input, output) = price(model);
+    (input_tokens * input + output_tokens * output) / 1_000_000.0
+}
+
+/// Lead calls for `candidates` groups whose prompts add up to `prompt_chars`.
+pub fn lead_cost(models: &Models, prompt_chars: usize, candidates: usize) -> f64 {
+    let chunks = prompt_chars.div_ceil(lead::CHUNK_CHARS).max(1) as f64;
+    let input = prompt_chars as f64 / CHARS_PER_TOKEN + chunks * lead::SYSTEM.len() as f64;
+    let output = candidates as f64 * LEAD_OUTPUT_PER_CANDIDATE;
+
+    dollars(&models.lead, input, output) * RETRY_FACTOR
+}
+
+/// One writer call per entry, each sized by its lines of code (capped like the real prompt).
+pub fn writer_cost(models: &Models, lines_per_entry: impl IntoIterator<Item = u64>) -> f64 {
+    let cap = writer::CODE_BUDGET as f64;
+    let total: f64 = lines_per_entry
+        .into_iter()
+        .map(|lines| {
+            let code_chars = (lines as f64 * CHARS_PER_LINE).min(cap);
+            dollars(&models.writer, code_chars / CHARS_PER_TOKEN + WRITER_OVERHEAD_TOKENS, WRITER_OUTPUT_TOKENS)
+        })
+        .sum();
+
+    total * RETRY_FACTOR
+}
+
+pub fn overview_cost(models: &Models) -> f64 {
+    dollars(&models.overview, OVERVIEW_INPUT_TOKENS, OVERVIEW_OUTPUT_TOKENS)
+}
+
+/// Asks before spending more than `free_below` dollars. Once a total is approved, later estimates that
+/// fit inside it pass without asking again.
+pub struct CostGate<'a> {
+    ask: &'a (dyn Fn(&str) -> bool + Sync),
+    free_below: f64,
+    approved: Mutex<f64>,
+}
+
+impl<'a> CostGate<'a> {
+    pub fn new(free_below: f64, ask: &'a (dyn Fn(&str) -> bool + Sync)) -> Self {
+        Self { ask, free_below, approved: Mutex::new(0.0) }
+    }
+
+    /// `Ok` to go ahead with spending about `dollars` on `what`; an error when the answer is no.
+    pub fn check(&self, what: &str, dollars: f64) -> Result<()> {
+        let mut approved = self.approved.lock().expect("cost gate lock");
+
+        if dollars < self.free_below || dollars <= *approved * APPROVAL_SLACK {
+            return Ok(());
+        }
+
+        let question = format!("{what}: about ${dollars:.2} in model calls");
+
+        if (self.ask)(&question) {
+            *approved = approved.max(dollars);
+            Ok(())
+        } else {
+            bail!("stopped before spending anything more ({question})")
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn prices_follow_the_model_family() {
+        assert_eq!(price("claude-haiku-5-5"), (0.10, 0.50));
+        assert_eq!(price("claude-sonnet-5-5"), (2.0, 10.0));
+        assert_eq!(price("claude-opus-5-5"), (4.0, 20.0));
+        assert_eq!(price("some-new-model"), (4.0, 20.0));
+    }
+
+    #[test]
+    fn writer_cost_caps_huge_entries() {
+        let models = Models::default();
+        let capped = writer_cost(&models, [10_000_000]);
+        let at_cap = writer_cost(&models, [(writer::CODE_BUDGET as f64 / CHARS_PER_LINE) as u64]);
+
+        assert!((capped - at_cap).abs() < 1e-9);
+        assert!(writer_cost(&models, [100, 100]) > writer_cost(&models, [100]));
+    }
+
+    #[test]
+    fn a_large_repo_lands_in_a_plausible_range() {
+        // speak-api's shape: ~2,100 groups, ~500k lines, a few hundred entries.
+        let models = Models::default();
+        let lead = lead_cost(&models, 1_000_000, 2_100);
+        let writers = writer_cost(&models, std::iter::repeat_n(1_200, 400));
+
+        assert!((3.0..15.0).contains(&lead), "lead {lead}");
+        assert!((10.0..60.0).contains(&writers), "writers {writers}");
+    }
+
+    #[test]
+    fn gate_asks_once_then_lets_smaller_estimates_through() {
+        let asked = AtomicUsize::new(0);
+        let yes = |_: &str| {
+            asked.fetch_add(1, Ordering::SeqCst);
+            true
+        };
+        let gate = CostGate::new(1.0, &yes);
+
+        gate.check("cheap", 0.5).unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        gate.check("backfill", 20.0).unwrap();
+        gate.check("writing docs", 22.0).unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        gate.check("writing docs", 40.0).unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn gate_refusal_is_an_error_that_names_the_amount() {
+        let no = |_: &str| false;
+        let gate = CostGate::new(1.0, &no);
+
+        let error = gate.check("speak-api", 31.4).unwrap_err().to_string();
+
+        assert!(error.contains("$31.40"), "{error}");
+    }
+}

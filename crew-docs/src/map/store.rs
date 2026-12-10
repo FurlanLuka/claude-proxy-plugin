@@ -1,0 +1,167 @@
+use std::path::{Path, PathBuf};
+
+use anyhow::{bail, Context, Result};
+use tracing::info;
+
+use crate::map::model::{EntryKind, State, STATE_VERSION};
+use crate::util::slugify;
+
+pub const STATE_FILE: &str = "state.json";
+pub const OVERVIEW_FILE: &str = "overview.md";
+
+pub fn state_path(output: &Path) -> PathBuf {
+    output.join(STATE_FILE)
+}
+
+pub fn load(output: &Path) -> Result<Option<State>> {
+    let path = state_path(output);
+
+    if !path.exists() {
+        return Ok(None);
+    }
+
+    let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+    let state: State =
+        serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
+
+    if state.version != STATE_VERSION {
+        bail!(
+            "{} was written by another crew-docs version ({}, expected {STATE_VERSION}); move it away to rescan",
+            path.display(),
+            state.version
+        );
+    }
+
+    Ok(Some(state))
+}
+
+/// Write to a temp file in the same folder, then rename: a reader (the live view) never sees half a
+/// file, and a crash leaves the previous version intact.
+pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    }
+
+    let tmp = path.with_extension(format!("tmp-{}", std::process::id()));
+    std::fs::write(&tmp, bytes).with_context(|| format!("writing {}", tmp.display()))?;
+    std::fs::rename(&tmp, path).with_context(|| format!("replacing {}", path.display()))?;
+
+    Ok(())
+}
+
+pub fn save_state(output: &Path, state: &State) -> Result<()> {
+    let bytes = serde_json::to_vec_pretty(state).context("serializing state")?;
+    write_atomic(&state_path(output), &bytes)
+}
+
+/// Where an entry's doc lives. Slugs are re-checked here so nothing outside `output` is ever touched.
+pub fn doc_path(output: &Path, kind: EntryKind, slug: &str) -> Result<PathBuf> {
+    if slug.is_empty() || slugify(slug) != slug {
+        bail!("refusing unsafe entry slug {slug:?}");
+    }
+
+    Ok(output.join(kind.folder()).join(format!("{slug}.md")))
+}
+
+/// Writes only when the content differs, so unchanged docs keep their bytes and timestamps.
+pub fn write_doc(output: &Path, kind: EntryKind, slug: &str, content: &str) -> Result<bool> {
+    let path = doc_path(output, kind, slug)?;
+
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+
+    write_atomic(&path, content.as_bytes())?;
+    Ok(true)
+}
+
+pub fn delete_doc(output: &Path, kind: EntryKind, slug: &str) -> Result<()> {
+    let path = doc_path(output, kind, slug)?;
+
+    if path.exists() {
+        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+        info!(slug, path = %path.display(), "removed doc of empty entry");
+    }
+
+    Ok(())
+}
+
+pub const AREAS_FOLDER: &str = "areas";
+
+/// Where an area's page lives; the same slug check as entry docs.
+pub fn area_path(output: &Path, slug: &str) -> Result<PathBuf> {
+    if slug.is_empty() || slugify(slug) != slug {
+        bail!("refusing unsafe area slug {slug:?}");
+    }
+
+    Ok(output.join(AREAS_FOLDER).join(format!("{slug}.md")))
+}
+
+pub fn write_area(output: &Path, slug: &str, content: &str) -> Result<bool> {
+    let path = area_path(output, slug)?;
+
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+
+    write_atomic(&path, content.as_bytes())?;
+    Ok(true)
+}
+
+pub fn delete_area(output: &Path, slug: &str) -> Result<()> {
+    let path = area_path(output, slug)?;
+
+    if path.exists() {
+        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+
+    Ok(())
+}
+
+pub fn write_overview(output: &Path, content: &str) -> Result<()> {
+    write_atomic(&output.join(OVERVIEW_FILE), content.as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn state_round_trips_and_rejects_other_versions() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = State::new();
+        state.add_tokens("2026-12-08", 10, 5);
+
+        save_state(dir.path(), &state).unwrap();
+        let loaded = load(dir.path()).unwrap().unwrap();
+
+        assert_eq!(loaded.tokens["2026-12-08"].calls, 1);
+
+        state.version = 99;
+        save_state(dir.path(), &state).unwrap();
+        assert!(load(dir.path()).is_err());
+    }
+
+    #[test]
+    fn docs_stay_inside_output() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert!(doc_path(dir.path(), EntryKind::Feature, "../x").is_err());
+        assert!(doc_path(dir.path(), EntryKind::Feature, "a/b").is_err());
+        assert!(write_doc(dir.path(), EntryKind::System, "mail", "x").unwrap());
+        assert!(!write_doc(dir.path(), EntryKind::System, "mail", "x").unwrap());
+        delete_doc(dir.path(), EntryKind::System, "mail").unwrap();
+        assert!(!dir.path().join("systems/mail.md").exists());
+        assert!(area_path(dir.path(), "../x").is_err());
+        assert!(write_area(dir.path(), "b2b", "x").unwrap());
+        delete_area(dir.path(), "b2b").unwrap();
+        assert!(!dir.path().join("areas/b2b.md").exists());
+    }
+
+    #[test]
+    fn missing_state_is_none() {
+        let dir = tempfile::tempdir().unwrap();
+
+        assert!(load(dir.path()).unwrap().is_none());
+    }
+}

@@ -1,0 +1,11 @@
+{
+  "description": "A billing feature whose email function is renamed and edited in a second commit: the renamed function must keep its entry.",
+  "sources": ["api"],
+  "after": {},
+  "expect": {
+    "renamed": [["api:app/billing/invoices.py#send_invoice_email", "api:app/billing/invoices.py#email_invoice"]],
+    "docs": [
+      { "unit": "api:app/billing/invoices.py#email_invoice", "any_words": ["invoice"], "mentions": ["email_invoice"] }
+    ]
+  }
+}

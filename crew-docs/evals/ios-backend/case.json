@@ -1,0 +1,20 @@
+{
+  "description": "A Python backend mapped first, then an iOS app that must attach to the backend's sync and profile features and add its own onboarding.",
+  "sources": ["backend", "ios"],
+  "expect": {
+    "together": [
+      ["backend:app/sync.py#pull_changes", "ios:App/Sync/SyncClient.swift#SyncClient.pullChanges"],
+      ["backend:app/profile.py#get_profile", "ios:App/Profile/ProfileClient.swift#ProfileClient.fetchProfile"]
+    ],
+    "apart": [
+      ["backend:app/sync.py#pull_changes", "backend:app/profile.py#get_profile"],
+      ["ios:App/Onboarding/OnboardingView.swift#OnboardingView", "ios:App/Profile/ProfileView.swift#ProfileView"]
+    ],
+    "features": ["ios:App/Onboarding/OnboardingView.swift#OnboardingView", "backend:app/sync.py#push_changes"],
+    "docs": [
+      { "unit": "backend:app/sync.py#push_changes", "any_words": ["sync", "offline", "change"], "mentions": ["push_changes"] },
+      { "unit": "ios:App/Onboarding/OnboardingView.swift#OnboardingView", "any_words": ["onboarding", "first", "intro"], "mentions": [] }
+    ],
+    "overview_names_all": true
+  }
+}

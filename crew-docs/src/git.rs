@@ -1,0 +1,301 @@
+use std::collections::HashMap;
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+
+use anyhow::{bail, Context, Result};
+use tracing::{debug, info};
+
+/// Every git call goes through here: no shell, arguments passed as a list.
+fn git(dir: &Path, args: &[&str]) -> Result<String> {
+    debug!(dir = %dir.display(), ?args, "git");
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .output()
+        .with_context(|| format!("running git {}", args.join(" ")))?;
+
+    if !output.status.success() {
+        bail!(
+            "git {} failed in {}: {}",
+            args.join(" "),
+            dir.display(),
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+}
+
+pub fn repo_root(dir: &Path) -> Result<PathBuf> {
+    let out = git(dir, &["rev-parse", "--show-toplevel"])?;
+    let root = PathBuf::from(out.trim());
+
+    Ok(root.canonicalize().unwrap_or(root))
+}
+
+/// `main` if it exists locally or on origin, else `master`.
+pub fn default_branch(root: &Path) -> Result<String> {
+    for branch in ["main", "master"] {
+        if resolve_commit(root, branch).is_ok() {
+            return Ok(branch.into());
+        }
+    }
+
+    bail!(
+        "{} has neither a main nor a master branch; set \"branch\" for this source",
+        root.display()
+    )
+}
+
+/// The commit a branch points at, trying the local branch, then `origin/<branch>`.
+pub fn resolve_commit(root: &Path, branch: &str) -> Result<String> {
+    for candidate in [branch.to_string(), format!("origin/{branch}")] {
+        let spec = format!("{candidate}^{{commit}}");
+
+        if let Ok(out) = git(root, &["rev-parse", "--verify", "--quiet", &spec]) {
+            let sha = out.trim().to_string();
+
+            if !sha.is_empty() {
+                return Ok(sha);
+            }
+        }
+    }
+
+    bail!("branch {branch} not found in {}", root.display())
+}
+
+pub fn is_ancestor(root: &Path, ancestor: &str, commit: &str) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["merge-base", "--is-ancestor", ancestor, commit])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false)
+}
+
+#[derive(Debug, Clone)]
+pub struct TreeFile {
+    pub path: String,
+    pub blob: String,
+    pub size: u64,
+}
+
+pub fn list_files(root: &Path, commit: &str) -> Result<Vec<TreeFile>> {
+    let out = git(root, &["ls-tree", "-r", "-z", "--long", commit])?;
+    let mut files = Vec::new();
+
+    for record in out.split('\0').filter(|r| !r.is_empty()) {
+        let Some((meta, path)) = record.split_once('\t') else {
+            continue;
+        };
+        let parts: Vec<&str> = meta.split_whitespace().collect();
+
+        if parts.len() < 4 || parts[1] != "blob" {
+            continue;
+        }
+
+        files.push(TreeFile {
+            path: path.to_string(),
+            blob: parts[2].to_string(),
+            size: parts[3].parse().unwrap_or(0),
+        });
+    }
+
+    Ok(files)
+}
+
+/// Reads blob contents in one `git cat-file --batch` process.
+pub fn read_blobs(root: &Path, blobs: &[String]) -> Result<HashMap<String, Vec<u8>>> {
+    let mut child = Command::new("git")
+        .arg("-C")
+        .arg(root)
+        .args(["cat-file", "--batch"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("starting git cat-file")?;
+
+    let mut stdin = child.stdin.take().context("cat-file stdin")?;
+    let request: String = blobs.iter().map(|b| format!("{b}\n")).collect();
+    let writer = std::thread::spawn(move || {
+        let _ = stdin.write_all(request.as_bytes());
+    });
+
+    let mut reader = BufReader::new(child.stdout.take().context("cat-file stdout")?);
+    let mut contents = HashMap::new();
+
+    for _ in blobs {
+        let mut header = String::new();
+
+        if reader.read_line(&mut header)? == 0 {
+            break;
+        }
+
+        let parts: Vec<&str> = header.split_whitespace().collect();
+
+        if parts.len() < 3 {
+            continue;
+        }
+
+        let size: usize = parts[2].parse().unwrap_or(0);
+        let mut data = vec![0u8; size];
+        reader.read_exact(&mut data)?;
+        let mut newline = [0u8; 1];
+        reader.read_exact(&mut newline)?;
+        contents.insert(parts[0].to_string(), data);
+    }
+
+    let _ = writer.join();
+    child.wait()?;
+
+    Ok(contents)
+}
+
+/// Old path → new path for files git sees as renamed between two commits.
+pub fn renames(root: &Path, from: &str, to: &str) -> Result<HashMap<String, String>> {
+    let out = git(
+        root,
+        &["diff", "--find-renames", "--name-status", "-z", from, to],
+    )?;
+    let fields: Vec<&str> = out.split('\0').collect();
+    let mut renamed = HashMap::new();
+    let mut i = 0;
+
+    while i < fields.len() {
+        let status = fields[i];
+
+        if status.starts_with('R') && i + 2 < fields.len() {
+            renamed.insert(fields[i + 1].to_string(), fields[i + 2].to_string());
+            i += 3;
+        } else if status.starts_with('C') {
+            i += 3;
+        } else {
+            i += 2;
+        }
+    }
+
+    info!(root = %root.display(), from, to, renamed = renamed.len(), "renames since last scan");
+
+    Ok(renamed)
+}
+
+/// Date of the most recent commit touching each path, from the last few thousand commits.
+pub fn last_change_dates(root: &Path, commit: &str) -> Result<HashMap<String, String>> {
+    let out = git(
+        root,
+        &[
+            "-c",
+            "core.quotePath=false",
+            "log",
+            "-n",
+            "3000",
+            "--format=%x00%cs",
+            "--name-only",
+            commit,
+        ],
+    )?;
+    let mut dates = HashMap::new();
+
+    for block in out.split('\0').filter(|b| !b.trim().is_empty()) {
+        let mut lines = block.lines();
+        let Some(date) = lines.next() else { continue };
+
+        for path in lines.filter(|l| !l.trim().is_empty()) {
+            dates
+                .entry(path.trim().to_string())
+                .or_insert_with(|| date.trim().to_string());
+        }
+    }
+
+    Ok(dates)
+}
+
+#[doc(hidden)]
+pub mod test_support {
+    use std::path::Path;
+    use std::process::Command;
+
+    pub fn run(dir: &Path, args: &[&str]) {
+        let status = Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args([
+                "-c",
+                "user.name=crew-docs-test",
+                "-c",
+                "user.email=test@example.com",
+                "-c",
+                "commit.gpgsign=false",
+            ])
+            .args(args)
+            .output()
+            .expect("git runs");
+
+        assert!(
+            status.status.success(),
+            "git {args:?}: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+    }
+
+    pub fn init_repo(dir: &Path, branch: &str, files: &[(&str, &str)]) {
+        std::fs::create_dir_all(dir).unwrap();
+        run(dir, &["init", "-q", "-b", branch]);
+        commit_files(dir, files, "init");
+    }
+
+    pub fn commit_files(dir: &Path, files: &[(&str, &str)], message: &str) {
+        for (path, text) in files {
+            let full = dir.join(path);
+            std::fs::create_dir_all(full.parent().unwrap()).unwrap();
+            std::fs::write(full, text).unwrap();
+        }
+
+        run(dir, &["add", "-A"]);
+        run(dir, &["commit", "-q", "--allow-empty", "-m", message]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::*;
+    use super::*;
+
+    #[test]
+    fn lists_reads_and_tracks_renames() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(
+            dir.path(),
+            "main",
+            &[("src/a.py", "def a():\n    return 1\n"), ("b.txt", "hi\n")],
+        );
+        let first = resolve_commit(dir.path(), "main").unwrap();
+        run(dir.path(), &["mv", "src/a.py", "src/moved.py"]);
+        commit_files(dir.path(), &[], "move");
+        let second = resolve_commit(dir.path(), "main").unwrap();
+
+        let files = list_files(dir.path(), &second).unwrap();
+        let paths: Vec<&str> = files.iter().map(|f| f.path.as_str()).collect();
+        let blobs = read_blobs(dir.path(), &[files[1].blob.clone()]).unwrap();
+        let renamed = renames(dir.path(), &first, &second).unwrap();
+
+        assert_eq!(paths, vec!["b.txt", "src/moved.py"]);
+        assert_eq!(
+            blobs.values().next().unwrap(),
+            b"def a():\n    return 1\n"
+        );
+        assert_eq!(renamed.get("src/a.py").map(String::as_str), Some("src/moved.py"));
+        assert!(is_ancestor(dir.path(), &first, &second));
+        assert!(!is_ancestor(dir.path(), &second, &first));
+        assert_eq!(default_branch(dir.path()).unwrap(), "main");
+        assert!(last_change_dates(dir.path(), &second)
+            .unwrap()
+            .contains_key("src/moved.py"));
+    }
+}

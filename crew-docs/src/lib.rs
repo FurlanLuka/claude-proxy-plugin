@@ -1,0 +1,57 @@
+pub mod config;
+pub mod git;
+pub mod logging;
+
+pub mod parse {
+    pub mod languages;
+    pub mod units;
+}
+
+pub mod graph {
+    pub mod candidates;
+    pub mod entry_points;
+    pub mod imports;
+    pub mod links;
+    pub mod reach;
+    pub mod routes;
+}
+
+pub mod map {
+    pub mod assemble;
+    pub mod catchup;
+    pub mod coverage;
+    pub mod decisions;
+    pub mod model;
+    pub mod render;
+    pub mod store;
+}
+
+pub mod agents {
+    pub mod area;
+    pub mod client;
+    pub mod lead;
+    pub mod llm;
+    pub mod overview;
+    pub mod rename;
+    pub mod reconcile;
+    pub mod taxonomy;
+    pub mod writer;
+}
+
+pub mod pipeline {
+    pub mod cost;
+    pub mod files;
+    pub mod inspect;
+    pub mod scan;
+    pub mod workers;
+    pub mod write;
+}
+
+pub mod view {
+    pub mod server;
+}
+
+pub mod eval;
+#[doc(hidden)]
+pub mod testing;
+pub mod util;

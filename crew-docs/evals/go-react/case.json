@@ -1,0 +1,23 @@
+{
+  "description": "A Go server and a React tablet app. The app reaches order endpoints through a table of named paths, kitchen endpoints through a base URL, and hears kitchen changes over a websocket event both sides name. Its orders and kitchen screens must join the server's features; the tip calculator touches no server and stays apart.",
+  "sources": ["server", "web"],
+  "expect": {
+    "together": [
+      ["server:internal/orders/service.go#Cancel", "web:src/api/orders.ts#cancelOrder"],
+      ["server:internal/kitchen/service.go#Bump", "web:src/api/kitchen.ts#bumpTicket"],
+      ["server:internal/kitchen/service.go#Bump", "web:src/pages/KitchenBoardPage.tsx#KitchenBoardPage"]
+    ],
+    "apart": [
+      ["server:internal/orders/service.go#Place", "server:internal/kitchen/service.go#Bump"],
+      ["web:src/pages/TipCalculatorPage.tsx#splitWithTip", "web:src/pages/OrdersPage.tsx#OrdersPage"],
+      ["web:src/pages/TipCalculatorPage.tsx#splitWithTip", "server:internal/orders/service.go#Place"]
+    ],
+    "systems": ["server:internal/realtime/hub.go#Broadcast"],
+    "features": ["server:internal/kitchen/service.go#Bump", "web:src/pages/TipCalculatorPage.tsx#splitWithTip"],
+    "docs": [
+      { "unit": "server:internal/kitchen/service.go#Bump", "any_words": ["kitchen", "ticket"], "mentions": ["Bump"] },
+      { "unit": "web:src/pages/TipCalculatorPage.tsx#splitWithTip", "any_words": ["tip", "bill"], "mentions": ["splitWithTip"] }
+    ],
+    "overview_names_all": true
+  }
+}

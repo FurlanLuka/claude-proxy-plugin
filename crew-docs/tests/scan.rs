@@ -1,0 +1,544 @@
+mod common;
+
+use common::*;
+use crew_docs::agents::llm::{LlmError, Task};
+use crew_docs::map::model::{DocStatus, EntryKind, UnitState};
+use crew_docs::testing::{Failure, ScriptedLlm};
+
+#[test]
+fn full_scan_writes_every_doc_with_one_or_three_workers() {
+    for workers in [1, 3] {
+        let fixture = Fixture::task_app();
+        let llm = fake();
+
+        let summary = scan(&fixture.config(&["api"], workers), Some(&llm));
+        let state = fixture.state();
+
+        assert!(summary.entries >= 4, "workers={workers}: {summary:?}");
+        assert_eq!(summary.failed, 0);
+        assert_eq!(summary.written, summary.entries);
+        assert!(state.entries.values().all(|e| e.doc == DocStatus::Written));
+        assert!(state.units.values().filter(|u| u.entry.is_some()).all(|u| u.state == UnitState::Green));
+        assert!(state.entries.values().any(|e| e.kind() == EntryKind::System));
+        assert_ne!(fixture.owner("tasks.js#createTask"), fixture.owner("reminders.js#remindTask"));
+        assert_eq!(fixture.owner("tasks.js#createTask"), fixture.owner("tasks.js#updateTask"));
+        assert!(!state.run.running);
+
+        for (path, text) in fixture.docs() {
+            let slug = path.file_stem().unwrap().to_string_lossy().into_owned();
+            assert!(text.contains(&ScriptedLlm::marker(&slug)), "{} lacks its own prose", path.display());
+        }
+
+        assert!(path_text(&fixture.output().join("overview.md")).contains(&ScriptedLlm::marker("overview")));
+        assert_eq!(tasks(&llm.calls()).iter().filter(|t| **t == Task::Lead).count(), 1);
+    }
+}
+
+#[test]
+fn catch_up_rewrites_only_the_entry_whose_code_changed() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&llm));
+    let reminders = fixture.owner("reminders.js#remindTask");
+    let before = fixture.docs();
+    llm.clear_calls();
+
+    fixture.commit(
+        "api",
+        &[("reminders.js", "function remindTask() {\n  const due = findDue()\n  if (due.length) sendEmail(due)\n  log()\n}\n\nfunction findDue() {\n  return db()\n}\n")],
+    );
+    scan(&config, Some(&llm));
+
+    assert_eq!(writer_keys(&llm.calls()), vec![reminders.clone()]);
+    assert!(!tasks(&llm.calls()).contains(&Task::Lead));
+
+    for ((path, old), (_, new)) in before.iter().zip(fixture.docs()) {
+        if !path.ends_with(format!("{reminders}.md")) {
+            assert_eq!(old, &new, "{} changed", path.display());
+        }
+    }
+}
+
+#[test]
+fn small_edits_go_to_the_small_model_with_the_old_doc() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 1);
+    fixture.commit(
+        "api",
+        &[("reminders.js", "function remindTask() {\n  const due = findDue()\n  sendEmail(due)\n  log()\n  log()\n  log()\n  log()\n  log()\n  log()\n  log()\n  log()\n}\n\nfunction findDue() {\n  return db()\n}\n")],
+    );
+    scan(&config, Some(&llm));
+    llm.clear_calls();
+
+    fixture.commit(
+        "api",
+        &[("reminders.js", "function remindTask() {\n  const due = findDue()\n  sendEmail(due)\n  log()\n  log()\n  log()\n  log()\n  log()\n  log()\n  log()\n  log()\n}\n\nfunction findDue() {\n  return db() || []\n}\n")],
+    );
+    scan(&config, Some(&llm));
+
+    let calls = llm.calls();
+    let writes: Vec<_> = calls.iter().filter(|c| matches!(c.task, Task::Writer | Task::SmallWriter)).collect();
+    assert_eq!(writes.len(), 1);
+    assert_eq!(writes[0].task, Task::SmallWriter);
+    assert_eq!(writes[0].model, "claude-haiku-5-5");
+}
+
+#[test]
+fn comment_only_change_costs_nothing() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&llm));
+    llm.clear_calls();
+
+    fixture.commit(
+        "api",
+        &[("reminders.js", "// Sends reminders.\nfunction remindTask() {\n  // the due ones\n  const due = findDue()\n  sendEmail(due)\n  log()\n}\n\nfunction findDue() {\n  return db()\n}\n")],
+    );
+    let summary = scan(&config, Some(&llm));
+
+    assert_eq!(llm.calls(), vec![]);
+    assert_eq!(summary.written, 0);
+}
+
+#[test]
+fn a_commit_touching_only_the_map_moves_the_commit_and_costs_nothing() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let mut config = fixture.config(&["api"], 3);
+    config.output = fixture.repo("api").join("docs-map");
+    scan(&config, Some(&llm));
+    llm.clear_calls();
+
+    fixture.git("api", &["add", "-A"]);
+    fixture.git("api", &["commit", "-q", "-m", "commit the map"]);
+    scan(&config, Some(&llm));
+
+    let state = crew_docs::map::store::load(&config.output).unwrap().unwrap();
+    let head = crew_docs::git::resolve_commit(&config.sources[0].path, "main").unwrap();
+    assert_eq!(llm.calls(), vec![]);
+    assert_eq!(state.sources[0].last_commit.as_deref(), Some(head.as_str()));
+    assert!(state.units.keys().all(|id| !id.contains("docs-map")));
+}
+
+#[test]
+fn moved_file_keeps_its_claims_without_calls() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&llm));
+    let owner = fixture.owner("reminders.js#remindTask");
+    llm.clear_calls();
+
+    fixture.git("api", &["mv", "reminders.js", "remind.js"]);
+    fixture.git("api", &["commit", "-q", "-m", "move"]);
+    scan(&config, Some(&llm));
+
+    assert_eq!(fixture.owner("remind.js#remindTask"), owner);
+    assert_eq!(writer_keys(&llm.calls()), Vec::<String>::new());
+    assert!(fixture.docs().iter().any(|(_, text)| text.contains("remind.js")));
+}
+
+#[test]
+fn renamed_function_keeps_its_entry() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&llm));
+    let owner = fixture.owner("reminders.js#findDue");
+    llm.clear_calls();
+
+    fixture.commit(
+        "api",
+        &[("reminders.js", "function remindTask() {\n  const due = findDueTasks()\n  sendEmail(due)\n  log()\n}\n\nfunction findDueTasks() {\n  return db() || []\n}\n")],
+    );
+    scan(&config, Some(&llm));
+
+    assert!(tasks(&llm.calls()).contains(&Task::Rename));
+    assert_eq!(fixture.owner("reminders.js#findDueTasks"), owner);
+    assert_eq!(writer_keys(&llm.calls()), vec![owner]);
+}
+
+#[test]
+fn failures_retry_once_then_turn_red_and_the_next_run_retries_only_those() {
+    // A first scan learns the slugs the scripted lead gives each entry.
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let probe = fake();
+    scan(&config, Some(&probe));
+    let reminders = fixture.owner("reminders.js#remindTask");
+    let tasks_entry = fixture.owner("tasks.js#createTask");
+    let export = fixture.owner("export.js#exportCsv");
+
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let llm = fake();
+    llm.fail(Task::Writer, &reminders, vec![Failure::Error(LlmError::Refused("cyber".into())), Failure::Error(LlmError::Refused("cyber".into()))]);
+    llm.fail(Task::Writer, &tasks_entry, vec![Failure::BadAnswer]);
+    llm.fail(Task::Writer, &export, vec![Failure::Error(LlmError::Truncated)]);
+
+    let summary = scan(&config, Some(&llm));
+    let state = fixture.state();
+
+    assert_eq!(summary.failed, 1);
+    assert_eq!(state.entries[&reminders].doc, DocStatus::Failed);
+    assert!(state.entries[&reminders].error.as_deref().unwrap().contains("declined"));
+    assert!(state.units.values().filter(|u| u.entry.as_deref() == Some(reminders.as_str())).all(|u| u.state == UnitState::Red));
+    assert_eq!(state.entries[&tasks_entry].doc, DocStatus::Written);
+    assert_eq!(state.entries[&export].doc, DocStatus::Written);
+    assert_eq!(llm.calls().iter().filter(|c| c.key == tasks_entry).count(), 2);
+    assert_eq!(llm.calls().iter().filter(|c| c.key == reminders && c.task == Task::Writer).count(), 2);
+    let export_calls: Vec<u32> = llm.calls().iter().filter(|c| c.key == export && c.task == Task::Writer).map(|c| c.max_tokens).collect();
+    assert_eq!(export_calls.len(), 2);
+    assert_eq!(export_calls[1], export_calls[0] * 2);
+    assert!(llm.calls().iter().filter(|c| c.key == tasks_entry).nth(1).unwrap().prompt.contains("inventedFunction"));
+
+    llm.clear_calls();
+    let again = scan(&config, Some(&llm));
+
+    assert_eq!(writer_keys(&llm.calls()), vec![reminders.clone()]);
+    assert_eq!(again.failed, 0);
+    assert_eq!(fixture.state().entries[&reminders].doc, DocStatus::Written);
+}
+
+#[test]
+fn naming_code_another_entry_owns_keeps_the_doc_without_a_second_call() {
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let probe = fake();
+    scan(&config, Some(&probe));
+    let reminders = fixture.owner("reminders.js#remindTask");
+
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let llm = fake();
+    llm.fail(Task::Writer, &reminders, vec![Failure::NamesOtherCode("exportCsv".into())]);
+
+    let summary = scan(&config, Some(&llm));
+    let entry = &fixture.state().entries[&reminders];
+
+    assert_eq!(summary.failed, 0);
+    assert_eq!(llm.calls().iter().filter(|c| c.key == reminders && c.task == Task::Writer).count(), 1);
+    // The name stays in the text, no longer marked as this entry's code.
+    assert_eq!(entry.how_it_works.as_deref(), Some("It hands over to exportCsv."));
+}
+
+#[test]
+fn an_interrupted_run_resumes_where_it_stopped() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&llm));
+    let reminders = fixture.owner("reminders.js#remindTask");
+
+    let mut state = fixture.state();
+    for unit in state.units.values_mut().filter(|u| u.entry.as_deref() == Some(reminders.as_str())) {
+        unit.written_fingerprint = None;
+    }
+    state.entries.get_mut(&reminders).unwrap().doc = DocStatus::Pending;
+    state.run.running = true;
+    crew_docs::map::store::save_state(&config.output, &state).unwrap();
+    llm.clear_calls();
+
+    scan(&config, Some(&llm));
+
+    assert_eq!(writer_keys(&llm.calls()), vec![reminders]);
+    assert!(!fixture.state().run.running);
+}
+
+#[test]
+fn map_only_drafts_then_a_real_scan_runs_the_lead() {
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+
+    let summary = scan(&config, None);
+    let draft = fixture.state();
+
+    assert_eq!(summary.calls, 0);
+    assert!(draft.sources[0].lead_pending);
+    assert!(draft.entries.values().all(|e| e.provisional && e.what_it_does.is_none()));
+    assert!(!fixture.docs().is_empty());
+
+    let llm = fake();
+    scan(&config, Some(&llm));
+    let state = fixture.state();
+
+    assert!(tasks(&llm.calls()).contains(&Task::Lead));
+    assert!(!state.sources[0].lead_pending);
+    assert!(state.entries.values().all(|e| !e.provisional && e.doc == DocStatus::Written));
+    assert!(state.entries.keys().all(|slug| slug.starts_with("e-")), "{:?}", state.entries.keys());
+}
+
+#[test]
+fn a_failed_lead_keeps_the_draft_and_retries_next_time() {
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let llm = fake();
+    llm.fail(Task::Lead, "api", vec![Failure::BadAnswer, Failure::BadAnswer]);
+
+    scan(&config, Some(&llm));
+    assert!(fixture.state().sources[0].lead_pending);
+    assert!(fixture.state().entries.values().all(|e| e.provisional));
+    // A draft is not worth a writer: its boundaries are redrawn first.
+    assert!(!tasks(&llm.calls()).contains(&Task::Writer));
+
+    llm.clear_calls();
+    scan(&config, Some(&llm));
+
+    assert!(tasks(&llm.calls()).contains(&Task::Lead));
+    assert!(!fixture.state().sources[0].lead_pending);
+}
+
+#[test]
+fn a_second_repo_attaches_to_the_first_by_shared_route() {
+    let fixture = Fixture::task_app();
+    crew_docs::git::test_support::init_repo(
+        &fixture.repo("ios"),
+        "main",
+        &[
+            (
+                "App/RemindClient.swift",
+                "final class RemindClient {\n    func remind(id: String) async throws {\n        try await APIClient.shared.request(method: \"POST\", path: \"/tasks/:id/remind\")\n    }\n}\n",
+            ),
+            (
+                "App/RemindButton.swift",
+                "import SwiftUI\n\nstruct RemindButton: View {\n    let client = RemindClient()\n    var body: some View {\n        Button(\"Remind\") { Task { try? await client.remind(id: \"1\") } }\n    }\n}\n",
+            ),
+            (
+                "App/APIClient.swift",
+                "final class APIClient {\n    static let shared = APIClient()\n    func request(method: String, path: String) async throws {}\n}\n",
+            ),
+        ],
+    );
+    let config = fixture.config(&["api", "ios"], 3);
+    let llm = fake();
+
+    scan(&config, Some(&llm));
+    let state = fixture.state();
+    let reminders = fixture.owner("reminders.js#remindTask");
+
+    assert_eq!(fixture.owner("RemindClient.swift#RemindClient.remind"), reminders);
+    assert!(state.entries[&reminders].sources.contains(&"ios".to_string()));
+    assert!(state.links.iter().any(|l| l.reason.contains("/tasks/") && (l.from == reminders || l.to == reminders)));
+}
+
+#[test]
+fn rewritten_history_is_handled_by_comparing_code() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&llm));
+    let owner = fixture.owner("export.js#exportCsv");
+    llm.clear_calls();
+
+    std::fs::write(fixture.repo("api").join("export.js"), "function exportCsv() { toCsv(); log(); return 1 }\nfunction toCsv() { return 'a,b' }\n").unwrap();
+    fixture.git("api", &["add", "-A"]);
+    fixture.git("api", &["commit", "-q", "--amend", "-m", "rewritten"]);
+    scan(&config, Some(&llm));
+
+    assert_eq!(writer_keys(&llm.calls()), vec![owner]);
+}
+
+#[test]
+fn network_errors_are_not_retried_by_the_writer_and_a_bad_key_stops_the_run() {
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 1);
+    let probe = fake();
+    scan(&config, Some(&probe));
+    let reminders = fixture.owner("reminders.js#remindTask");
+    let export = fixture.owner("export.js#exportCsv");
+
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 1);
+    let llm = fake();
+    llm.fail(Task::Writer, &reminders, vec![Failure::Error(LlmError::Transport("reset".into()))]);
+    scan(&config, Some(&llm));
+    assert_eq!(llm.calls().iter().filter(|c| c.key == reminders).count(), 1);
+    assert_eq!(fixture.state().entries[&reminders].doc, DocStatus::Failed);
+
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 1);
+    let llm = fake();
+    llm.fail(Task::Writer, &export, vec![Failure::Error(LlmError::Auth("revoked".into()))]);
+    let quiet = |_: &str| {};
+    let error = crew_docs::pipeline::scan::run(&config, &crew_docs::pipeline::scan::ScanOptions { llm: Some(&llm), progress: &quiet, gate: None })
+        .unwrap_err();
+    let state = fixture.state();
+
+    assert!(format!("{error:#}").contains("revoked"));
+    assert_eq!(state.entries[&export].doc, DocStatus::Pending);
+    assert!(state.entries.values().any(|e| e.doc == DocStatus::Pending && e.slug != export), "the rest stays queued");
+    assert!(!state.run.running);
+    assert_eq!(state.run.phase, "failed");
+}
+
+#[test]
+fn a_failed_rename_call_still_finishes_and_rewrites() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&llm));
+    let owner = fixture.owner("reminders.js#findDue");
+    llm.fail(Task::Rename, &owner, vec![Failure::Error(LlmError::Http { status: 500, message: "down".into() })]);
+    llm.clear_calls();
+
+    fixture.commit(
+        "api",
+        &[("reminders.js", "function remindTask() {\n  const due = findDueTasks()\n  sendEmail(due)\n  log()\n}\n\nfunction findDueTasks() {\n  return db() || []\n}\n")],
+    );
+    let summary = scan(&config, Some(&llm));
+
+    assert_eq!(summary.failed, 0);
+    assert_eq!(fixture.owner("reminders.js#findDueTasks"), owner);
+    assert_eq!(writer_keys(&llm.calls()), vec![owner]);
+}
+
+#[test]
+fn draft_docs_are_replaced_not_left_behind() {
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, None);
+    scan(&config, Some(&fake()));
+
+    let state = fixture.state();
+    let mut stems: Vec<String> =
+        fixture.docs().iter().map(|(p, _)| p.file_stem().unwrap().to_string_lossy().into_owned()).collect();
+    stems.sort();
+
+    assert_eq!(stems, state.entries.keys().cloned().collect::<Vec<_>>());
+}
+
+#[test]
+fn deleting_a_features_code_removes_its_doc_and_refreshes_the_overview() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&llm));
+    let export = fixture.owner("export.js#exportCsv");
+    llm.clear_calls();
+
+    fixture.git("api", &["rm", "-q", "export.js"]);
+    fixture.commit(
+        "api",
+        &[("routes.js", "app.post('/tasks', createTask)\napp.put('/tasks/:id', updateTask)\napp.post('/tasks/:id/remind', remindTask)\n")],
+    );
+    scan(&config, Some(&llm));
+    let state = fixture.state();
+
+    assert!(!state.entries.contains_key(&export));
+    assert!(fixture.docs().iter().all(|(p, _)| !p.ends_with(format!("{export}.md"))));
+    assert!(tasks(&llm.calls()).contains(&Task::Overview));
+}
+
+#[test]
+fn a_repo_added_later_attaches_to_the_existing_map() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    scan(&fixture.config(&["api"], 3), Some(&llm));
+    let reminders = fixture.owner("reminders.js#remindTask");
+    let before = fixture.docs();
+    crew_docs::git::test_support::init_repo(
+        &fixture.repo("ios"),
+        "main",
+        &[
+            (
+                "App/RemindClient.swift",
+                "final class RemindClient {\n    func remind(id: String) async throws {\n        try await APIClient.shared.request(method: \"POST\", path: \"/tasks/\\(id)/remind\")\n    }\n}\n",
+            ),
+            (
+                "App/RemindButton.swift",
+                "import SwiftUI\n\nstruct RemindButton: View {\n    let client = RemindClient()\n    var body: some View {\n        Button(\"Remind\") { Task { try? await client.remind(id: \"1\") } }\n    }\n}\n",
+            ),
+        ],
+    );
+    llm.clear_calls();
+
+    scan(&fixture.config(&["api", "ios"], 3), Some(&llm));
+    let calls = llm.calls();
+    let lead = calls.iter().find(|c| c.task == Task::Lead).expect("the new repo goes to the lead");
+
+    assert_eq!(lead.key, "ios");
+    assert!(lead.prompt.contains(&reminders) && lead.prompt.contains("/tasks/*/remind"), "evidence reaches the lead");
+    assert_eq!(fixture.owner("RemindClient.swift#RemindClient.remind"), reminders);
+
+    for ((path, old), (_, new)) in before.iter().zip(fixture.docs()) {
+        if !path.ends_with(format!("{reminders}.md")) {
+            assert_eq!(old, &new, "{} changed", path.display());
+        }
+    }
+}
+
+#[test]
+fn declining_the_estimate_spends_nothing_and_approving_asks_once() {
+    use crew_docs::pipeline::cost::CostGate;
+    use crew_docs::pipeline::scan::{run, ScanOptions};
+    use std::sync::Mutex;
+
+    let quiet = |_: &str| {};
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let llm = fake();
+    let no = |_: &str| false;
+    let gate = CostGate::new(0.0, &no);
+
+    let error = run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate) }).unwrap_err();
+
+    assert!(format!("{error:#}").contains('$'), "{error:#}");
+    assert!(llm.calls().is_empty());
+    assert!(!fixture.state().run.running);
+
+    let questions = Mutex::new(Vec::new());
+    let yes = |q: &str| {
+        questions.lock().unwrap().push(q.to_string());
+        true
+    };
+    let gate = CostGate::new(0.0, &yes);
+    run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate) }).unwrap();
+
+    let asked = questions.lock().unwrap().clone();
+    assert_eq!(asked.len(), 1, "the backfill is priced once, up front: {asked:?}");
+    assert!(asked[0].starts_with("api: placing"), "{asked:?}");
+    assert!(!llm.calls().is_empty());
+}
+
+#[test]
+fn include_maps_only_the_chosen_files() {
+    let fixture = Fixture::task_app();
+    let mut config = fixture.config(&["api"], 1);
+    config.sources[0].include = vec!["reminders.js".into()];
+
+    scan(&config, None);
+
+    let state = fixture.state();
+    assert!(!state.units.is_empty());
+    assert!(state.units.values().all(|u| u.path == "reminders.js"), "{:?}", state.units.keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn areas_get_a_plain_page_that_is_rewritten_only_when_their_entries_text_changes() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&llm));
+
+    let page = path_text(&fixture.output().join("areas/core.md"));
+    let area_calls = |llm: &crew_docs::testing::ScriptedLlm| tasks(&llm.calls()).into_iter().filter(|t| *t == Task::Area).count();
+    assert!(page.contains("groups related features"), "{page}");
+    assert!(page.contains("## Features"));
+    assert_eq!(area_calls(&llm), 1);
+
+    let reminders = fixture.owner("reminders.js#remindTask");
+    let doc = path_text(&fixture.output().join(format!("features/{reminders}.md")));
+    assert!(doc.contains("area: [Core](../areas/core.md)"), "{doc}");
+    assert!(doc.contains("## How it works\n\nSomeone starts it, and it does one thing at a time.\n\n## Technical details"), "{doc}");
+    assert!(path_text(&fixture.output().join("overview.md")).contains("## Product areas"));
+
+    // A code change rewrites the doc, but the fake writes the same plain text, so the area page stays.
+    llm.clear_calls();
+    fixture.commit("api", &[("reminders.js", "function remindTask() {\n  const due = findDue()\n  sendEmail(due)\n  log()\n  log()\n}\n\nfunction findDue() {\n  return db()\n}\n")]);
+    scan(&config, Some(&llm));
+    assert!(!writer_keys(&llm.calls()).is_empty());
+    assert_eq!(area_calls(&llm), 0);
+}

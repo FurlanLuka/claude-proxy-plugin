@@ -1,0 +1,22 @@
+{
+  "description": "One TypeScript backend: task routes, a reminder job and a CSV export on top of shared database, mail and logging code.",
+  "sources": ["api"],
+  "expect": {
+    "together": [
+      ["api:src/tasks/handlers.ts#createTask", "api:src/tasks/handlers.ts#updateTask", "api:src/tasks/handlers.ts#completeTask"]
+    ],
+    "apart": [
+      ["api:src/tasks/handlers.ts#createTask", "api:src/reminders/job.ts#runReminders"],
+      ["api:src/tasks/handlers.ts#createTask", "api:src/export/handlers.ts#exportTasksCsv"],
+      ["api:src/reminders/job.ts#runReminders", "api:src/lib/mail.ts#sendEmail"]
+    ],
+    "systems": ["api:src/lib/db.ts#query", "api:src/lib/mail.ts#sendEmail"],
+    "features": ["api:src/reminders/job.ts#runReminders", "api:src/export/handlers.ts#exportTasksCsv"],
+    "docs": [
+      { "unit": "api:src/reminders/job.ts#runReminders", "any_words": ["remind", "due"], "mentions": ["findDueTasks"] },
+      { "unit": "api:src/export/handlers.ts#exportTasksCsv", "any_words": ["csv", "export"], "mentions": ["toCsv"] },
+      { "unit": "api:src/lib/mail.ts#sendEmail", "any_words": ["email", "mail"], "mentions": [] }
+    ],
+    "overview_names_all": true
+  }
+}

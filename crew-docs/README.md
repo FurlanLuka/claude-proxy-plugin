@@ -1,0 +1,109 @@
+# crew-docs
+
+Maps your repos into features and shared systems, writes one Markdown doc for each, and keeps the docs current as the code changes. The docs are written for agents planning work, and for people asking what already exists and what can be reused.
+
+Each doc says what a part of the product does and how it works, in product words. A script adds the parts that can't be made up: the files and functions the doc covers, what it uses and what uses it, feature flags, tests, last change, and likely-deprecated code. Every function is claimed by exactly one doc, so coverage is a counted number, not a guess.
+
+## Install and run
+
+```text
+cargo install --path crew-docs
+cd your-repo
+export ANTHROPIC_API_KEY=...
+crew-docs scan
+```
+
+With no config, it maps the git repo you're in, follows `main` (or `master`), and writes to `docs-map/` in that repo. The first run maps everything. Every later run catches up from the last commit it covered and rewrites only the docs whose code changed. Committing `docs-map/` is up to you. Its `.gitignore` keeps the log out.
+
+While a scan runs, it serves a live view at `http://127.0.0.1:4777/`: features above, systems below, each function a cell that turns from grey (not mapped) to orange (waiting to be written) to green (written for this exact code), or red (failed). It also shows what the workers are writing, the queue, coverage, and tokens spent today. Click a product area or an entry to read its doc in the page; each doc has its own link (`#entry/<slug>`, `#area/<slug>`). `crew-docs view` serves the same page for a finished map.
+
+Other commands and flags:
+
+- `crew-docs scan --map-only` maps without any model call: the script's draft boundaries and no prose. The next scan with credentials redraws the boundaries properly.
+- `crew-docs scan --no-view` skips the live view. `--port` picks another port.
+- `crew-docs scan --include 'src/modules/billing/**'` maps only matching files (repeatable). Use it to try one module of a large repo before paying for all of it.
+- `crew-docs scan --yes` spends without asking. Without it, a run estimated above $1 prints the estimate and asks first, before any model call. With no terminal to ask in, it stops there. The estimate counts new docs and existing docs that will be rewritten because they gain code. It is an upper bound: the lead usually merges groups.
+- `crew-docs inspect` shows what the script alone found, for free: entry points, how much code they reach, what nothing reaches, and the links between sources with examples. `--unit <text>` shows one function's callers and callees. Use it to see why code went unmapped or why two repos did not connect.
+- `crew-docs eval` runs the prompt evals in `evals/` against the real model (see below).
+
+Credentials come from `ANTHROPIC_API_KEY`, then `ANTHROPIC_AUTH_TOKEN`, then `ant auth print-credentials`.
+
+## Config
+
+A `crew-docs.json` next to where you run it, or passed with `--config`, overrides the defaults. Paths are relative to the config file. Every field is optional except `sources`.
+
+```json
+{
+  "output": "map",
+  "sources": [
+    { "name": "backend", "path": "../backend", "branch": "main" },
+    { "name": "ios", "path": "../ios", "include": ["App/**"] }
+  ],
+  "exclude": ["legacy/**"],
+  "entry_points": [{ "source": "backend", "file": "src/workers/*.ts" }],
+  "models": { "lead": "claude-opus-5-5", "writer": "claude-sonnet-5-5", "small": "claude-haiku-5-5", "overview": "claude-opus-5-5" },
+  "workers": 8,
+  "max_workers": 24
+}
+```
+
+`workers` is how many model calls run side by side to start with. While docs are being written the count climbs toward `max_workers` (three times `workers` unless set, 32 at most) for as long as the service does not push back, and halves when it answers with a rate limit or overload. Tokens and cost are the same at any count. With `workers` set to 1 it stays at 1.
+
+Sources are mapped in order, and the first one's boundaries win. A later source attaches its code to existing entries wherever the evidence says it belongs. The rest of its code becomes entries of its own. Each cross-repo link records why it was made.
+
+The script finds these links between sources, strongest first:
+
+- **Same route.** One side serves a route and the other calls it. Served routes get their full path from nested routers (`app.use('/v1', router)`, `include_router(..., prefix=)`). Called paths are read where they are written: in the request itself, in a table of named endpoints (a Swift enum's `case .invoiceSend: "invoices/…"`, a constants object) wherever such a name is used for a request, or on top of a base-URL constant. Paths match on whole segments, so a client that leaves out `/v1` still matches.
+- **Same event or message name.** A distinctive string such as `kitchen.ticket.bumped` that both sides use in only a few places: websocket events, queue topics, push types.
+- **Same flag, same model name.** Hints that the lead weighs with the names and files.
+
+A link also speaks for the code a few calls above it: a screen that calls a data hook that calls an API function is linked to the route that function requests. Code that everything calls (a session lookup) passes nothing on.
+
+Paths assembled at runtime or generated from a schema that is not scanned are not seen. The lead then decides from names and behaviour alone, and the link says so.
+
+A source's `include` globs limit it to matching files, the same as `--include` on the command line.
+
+Add `entry_points` when the coverage numbers show a large unclaimed cluster that your framework starts in a way the script doesn't recognise.
+
+## What ends up on disk
+
+- `areas/<slug>.md`: one page per product area, the product lines you would name when describing the whole product ("B2B / Organizations", "Subscriptions & billing"). Plain language for product people, with the area's entries listed under finer groups when it is large. After the docs are written, one call sorts the entries into areas and groups from their plain text; it runs again only when entries are added, removed or renamed. A page is rewritten only when its entries' plain text changes.
+- `features/<slug>.md` and `systems/<slug>.md`: one doc per entry, in two levels. "What it does" and "How it works" are plain product language with no code names: a walkthrough of the feature with the rules that matter. "Technical details" names the functions, for agents planning code. When the doc format changes in a new version of crew-docs, existing docs are rewritten on the next scan. Each doc is regenerated from `state.json` on every run, so hand edits don't survive. The `<!-- crew-docs:generated -->` markers separate the script's facts from the writer's prose. The header says which commit the prose was written for.
+- `overview.md`: what the product is made of and how the parts connect. Agents should read this first. A line like this in your `CLAUDE.md` or `AGENTS.md` does it: "Before planning, read docs-map/overview.md: what exists, how it works, what to reuse."
+- `state.json`: claims, per-function fingerprints, coverage, token use and run progress. The live view reads this file.
+- `crew-docs.log`: structured JSON logs of every step and model call, without any credentials.
+
+## How a scan works
+
+1. Read each source at the head of its branch, skipping vendored, generated, binary and secret-shaped files. Parse every file into functions, methods, classes and constants with tree-sitter (Rust, Python, JavaScript, TypeScript, Go, Java, Swift). Files in other languages are mapped as whole files.
+2. Find entry points: routes, screens, jobs, CLI commands and mains. Build the call graph and see what each entry point reaches. Calls follow the file's imports in TypeScript, JavaScript and Python and the package folder in Go; elsewhere a name is matched only when few definitions carry it. Entry points that reach mostly the same code, weighed by lines, form a feature candidate; handlers in different folders need more in common to be joined. Code many reach becomes a system candidate. Code that nothing scanned calls is kept as a group per folder when it does real work, and is otherwise listed as likely dead or as a missed entry point. A group too large for one doc (3,000 lines) is cut along its folders.
+3. On a catch-up, carry file renames over, ask the small model whether a vanished function reappeared under a new name, and attach new code without a model call when the graph leaves no doubt.
+4. The lead model (Opus) decides the final entries: it merges, splits, names in the product's own words, and attaches to existing entries. Sources are placed one at a time, in order, so a later source attaches to what earlier ones drew. Inside one source the lead decides in small parts, up to `workers` side by side, and one short call afterwards looks over the entries they created: it joins what two parts named differently, folds tiny entries into their neighbours and replaces placeholder names. The script validates each answer. A first answer that breaks a rule gets one retry with the reason. A second answer whose only faults are size (more than 4,500 lines of one source in an entry, more than one writer can read) or a few forgotten groups is kept: the overflow becomes an entry of its own and the forgotten groups are placed alone. The size limit counts each source on its own, so a backend feature and its client screens share an entry. If a part still fails, the script's draft is kept for it, no doc is written for a draft entry, and the next scan redraws it.
+5. Writers (Sonnet, or Haiku for small edits) run at most `workers` at a time: systems first, then the features that use them. A writer whose code exceeds its budget gets every source's fair share in full and the signatures of the rest. A function a doc names must exist: a name that belongs to another entry is kept as plain text, an invented name gets the doc one retry, and then it is marked failed.
+6. Entries are sorted into product areas, each area gets a page, and the overview (the front page: what the product is, how its parts connect, every entry in one line) is rewritten when any doc was written or removed since it was last written. Area pages and the overview are written side by side.
+
+The "uses", "used by" and test lists only count calls that resolve to exactly one definition, so a common function name never invents a connection. A file's top level and methods the language calls on its own (destructors, defaults, formatting) go to the entry that owns most of the file. Files that contain a private key or a well-known token shape are never read, and model text is stripped of HTML, images and non-web links before it reaches a doc.
+
+Each function's fingerprint is a hash of its code without comments or formatting. So a comment-only commit, a reformat or a moved file costs no model calls.
+
+## Prompt evals
+
+`evals/<case>/` holds a small fixture repo per source and a `case.json` with expectations that are checked by plain code, no model judge. They cover which functions share an entry, which stay apart, what is a system, what each doc mentions, rename handling, and whether the overview names every entry. Cases:
+
+- `task-tracker`: one TypeScript backend with task routes, a reminder job and a CSV export on shared database, mail and logging code.
+- `ios-backend`: a Python backend mapped first, then an iOS app that must attach to its sync and profile features and add its own onboarding.
+- `rename-with-edit`: a function renamed and edited in a second commit must keep its entry.
+- `nested-routers`: an Express backend whose routes get their path from nested routers, then an iOS app that names endpoints in an enum. Invoices and payments must each span both repos; device-only settings stay apart.
+- `product-name`: a feature the code calls by a name of its own everywhere ("Pocket Coach"), next to another word the code uses for the model behind it ("tutor"). The entries must carry the product's name.
+- `satellites`: one capability with four small pieces around it (a reminder job, a picture for emails, a staff list, a sync to a messaging tool) and one unrelated capability. The pieces must not each become a feature of their own.
+- `client-layer`: a backend and a dashboard whose requests all sit in one folder of API functions and data hooks with inline callbacks. Its reports and goals screens must join the backend's features through that layer; the theme switch joins neither.
+- `go-react`: a Go server and a React app that reaches it through a table of named paths, a base-URL constant and a shared websocket event name. A tip calculator that calls nothing stays apart.
+
+Run them from `crew-docs/`, or point `--dir` at the cases:
+
+```text
+crew-docs eval --runs 3
+crew-docs eval --case ios-backend
+```
+
+`cargo test` runs the same harness against a scripted stand-in for the model, so the harness itself is tested without credentials.

@@ -1,0 +1,22 @@
+{
+  "description": "A backend and a dashboard whose requests all sit in one folder of API functions and data hooks. Screens never make a request themselves: they call a hook, whose inline callback calls the API function. The reports and goals screens must still join the backend's reports and goals features, the two must stay apart, and the theme switch joins neither.",
+  "sources": ["api", "web"],
+  "expect": {
+    "together": [
+      ["api:src/reports/reports.service.ts#requestReport", "web:src/components/reports/CreateReportForm.tsx#CreateReportForm"],
+      ["api:src/reports/reports.service.ts#listForOrganization", "web:src/components/reports/ReportsTable.tsx#ReportsTable"],
+      ["api:src/goals/goals.service.ts#createGoal", "web:src/components/goals/GoalsList.tsx#GoalsList"]
+    ],
+    "apart": [
+      ["api:src/reports/reports.service.ts#requestReport", "api:src/goals/goals.service.ts#createGoal"],
+      ["web:src/components/reports/ReportsTable.tsx#ReportsTable", "web:src/components/goals/GoalsList.tsx#GoalsList"],
+      ["web:src/theme/useThemeMode.ts#useThemeMode", "web:src/components/reports/ReportsTable.tsx#ReportsTable"]
+    ],
+    "features": ["api:src/reports/reports.service.ts#requestReport", "api:src/goals/goals.service.ts#createGoal"],
+    "docs": [
+      { "unit": "api:src/reports/reports.service.ts#requestReport", "any_words": ["report"], "mentions": ["requestReport"] },
+      { "unit": "api:src/goals/goals.service.ts#createGoal", "any_words": ["goal"], "mentions": ["createGoal"] }
+    ],
+    "overview_names_all": true
+  }
+}

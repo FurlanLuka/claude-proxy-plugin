@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>crew-docs map</title>
+  <link rel="stylesheet" href="/app.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="top">
+    <div class="title">
+      <h1>crew-docs</h1>
+      <span id="phase" class="phase">loading…</span>
+    </div>
+    <dl class="stats">
+      <div><dt>Coverage</dt><dd id="coverage">–</dd></div>
+      <div><dt>Docs</dt><dd id="docs">–</dd></div>
+      <div><dt>Queue</dt><dd id="queue-depth">–</dd></div>
+      <div><dt>Tokens today</dt><dd id="tokens">–</dd></div>
+    </dl>
+  </header>
+  <p id="message" class="message"></p>
+  <ul class="legend" aria-label="Legend">
+    <li><span class="cell grey"></span>no entry yet</li>
+    <li><span class="cell orange"></span>waiting to be written</li>
+    <li><span class="cell green"></span>written and current</li>
+    <li><span class="cell red"></span>failed</li>
+    <li><span class="swatch active"></span>being written now</li>
+  </ul>
+  <main class="layout">
+    <div class="map">
+      <article id="reader" class="reader" hidden>
+        <button id="reader-back" type="button" class="back">← Back to the map</button>
+        <p id="reader-crumbs" class="crumbs"></p>
+        <h1 id="reader-title"></h1>
+        <p id="reader-meta" class="meta"></p>
+        <p id="reader-error" class="error"></p>
+        <div id="reader-body"></div>
+      </article>
+      <div id="bands">
+      <section id="areas-section" hidden>
+        <h2>Product areas</h2>
+        <div id="areas" class="band"></div>
+      </section>
+      <section>
+        <h2>Features</h2>
+        <div id="features" class="band"></div>
+      </section>
+      <section>
+        <h2>Systems</h2>
+        <div id="systems" class="band"></div>
+      </section>
+      <section>
+        <h2>Not claimed</h2>
+        <div id="unclaimed" class="band"></div>
+      </section>
+      </div>
+    </div>
+    <aside class="side">
+      <section>
+        <h2>Writing now</h2>
+        <ol id="active" class="list"></ol>
+      </section>
+      <section>
+        <h2>Up next</h2>
+        <ol id="queue" class="list"></ol>
+      </section>
+    </aside>
+  </main>
+</body>
+</html>

@@ -1,0 +1,19 @@
+{
+  "description": "A product whose main feature has a name of its own in the code: Pocket Coach, a spoken tutor. The folder, every function and the user-facing text say Pocket Coach; the code also says 'tutor' for the model behind it. The map must call the feature by its name and not paraphrase it as a tutor or coaching feature.",
+  "sources": ["api"],
+  "expect": {
+    "apart": [
+      ["api:src/modules/pocketCoach/pocketCoach.service.ts#startPocketCoachSession", "api:src/modules/billing/billing.service.ts#changePlan"]
+    ],
+    "together": [
+      ["api:src/modules/pocketCoach/pocketCoach.service.ts#startPocketCoachSession", "api:src/modules/pocketCoach/pocketCoach.service.ts#addPocketCoachTurn"]
+    ],
+    "features": ["api:src/modules/pocketCoach/pocketCoach.service.ts#startPocketCoachSession", "api:src/modules/billing/billing.service.ts#changePlan"],
+    "named": [
+      { "unit": "api:src/modules/pocketCoach/pocketCoach.service.ts#startPocketCoachSession", "contains": "Pocket Coach" },
+      { "unit": "api:src/modules/pocketCoach/pocketCoachNudges.job.ts#sendPocketCoachNudges", "contains": "Pocket Coach" }
+    ],
+    "max_features": 3,
+    "overview_names_all": true
+  }
+}

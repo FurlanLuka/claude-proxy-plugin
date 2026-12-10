@@ -1,0 +1,609 @@
+use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use anyhow::Result;
+use tracing::{info, warn};
+
+use crate::agents::llm::{Effort, Llm, LlmError, LlmRequest, LlmResponse, Task, Usage};
+use crate::agents::{area, overview, taxonomy};
+use crate::agents::writer::{self, UsedSystem, WriterInput, WriterOutput};
+use crate::config::Config;
+use crate::map::catchup::{writer_size, WriterSize};
+use crate::map::model::{DocStatus, EntryKind, State, DOC_FORMAT};
+use crate::map::render::{clean_model_text, render_area, render_entry, render_overview};
+use crate::map::store;
+use crate::pipeline::scan::{save, Progress, Snapshot};
+use crate::pipeline::workers::{self, Owner};
+use crate::util::today;
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct Outcome {
+    pub written: usize,
+    pub failed: usize,
+}
+
+/// Renders every doc and the overview from the state. A doc whose content did not change is not
+/// rewritten, so a catch-up only touches the files that actually moved.
+pub fn render_all(output: &Path, state: &State) -> Result<()> {
+    for entry in state.entries.values() {
+        store::write_doc(output, entry.kind(), &entry.slug, &render_entry(state, entry))?;
+    }
+
+    for slug in state.areas.keys() {
+        store::write_area(output, slug, &render_area(state, slug))?;
+    }
+
+    store::write_overview(output, &render_overview(state))
+}
+
+pub struct WriteJob {
+    slug: String,
+    request: LlmRequest,
+    allowed: HashSet<String>,
+    known: HashSet<String>,
+    fingerprints: Vec<(String, String)>,
+}
+
+pub struct WriteResult {
+    outcome: Result<WriterOutput, String>,
+    /// The credentials stopped working: stop the run instead of failing every remaining doc.
+    auth_failed: bool,
+    usage: Usage,
+    calls: u64,
+    fingerprints: Vec<(String, String)>,
+}
+
+/// Writes every entry whose code changed or whose doc is missing or failed, at most `workers` at a time.
+pub fn write_docs(
+    state: &mut State,
+    config: &Config,
+    snapshot: &Snapshot,
+    llm: &dyn Llm,
+    progress: Progress,
+) -> Result<Outcome> {
+    let pending: Vec<String> = state.entries.keys().filter(|slug| state.ready_to_write(slug)).cloned().collect();
+    let output = config.output.as_path();
+
+    if !pending.is_empty() {
+        let systems = pending.iter().filter(|s| state.entries[*s].kind() == EntryKind::System).count();
+        progress(&format!(
+            "writing {} docs ({} systems, {} features), about {}–{} model calls",
+            pending.len(),
+            systems,
+            pending.len() - systems,
+            pending.len(),
+            pending.len() * 2
+        ));
+    }
+
+    let items = workers::order(
+        pending,
+        |slug| state.entries[slug].kind() == EntryKind::System,
+        |slug| state.entries[slug].used_by.len(),
+        |slug| state.entries[slug].uses.clone(),
+    );
+    state.run.phase = "writing docs".into();
+
+    let mut owner = WriteOwner {
+        state,
+        config,
+        snapshot,
+        output,
+        progress,
+        outcome: Outcome::default(),
+        last_save: Instant::now() - Duration::from_secs(1),
+        error: None,
+        stopped: None,
+        pace: workers::Pace::new(config.workers, config.max_workers),
+        llm,
+    };
+
+    workers::run(items, config.workers, &mut owner, &|job: WriteJob| write_entry(llm, job));
+
+    if let Some(error) = owner.error.take() {
+        return Err(error);
+    }
+
+    if let Some(reason) = owner.stopped.take() {
+        anyhow::bail!("stopped writing docs: {reason}. Docs not written yet stay queued for the next scan");
+    }
+
+    let outcome = owner.outcome;
+    assign_areas(state, config, llm, progress)?;
+
+    // The overview is written from the docs, not from the area pages, so it is asked for while they
+    // are being written.
+    let stale = state.overview_stale || state.overview.is_none() || !state.areas_needing_write().is_empty();
+    let request = (stale && !state.entries.is_empty()).then(|| overview_request(state, config));
+    let answer = std::thread::scope(|scope| -> Result<_> {
+        let call = request.as_ref().map(|request| scope.spawn(move || llm.call(request)));
+
+        write_areas(state, config, llm, progress)?;
+
+        if call.is_some() {
+            state.run.phase = "writing overview".into();
+            save(output, state)?;
+        }
+
+        Ok(call.map(|call| call.join().expect("overview call panicked")))
+    })?;
+
+    if let Some(answer) = answer {
+        apply_overview(state, answer, progress);
+    }
+
+    Ok(outcome)
+}
+
+struct WriteOwner<'a> {
+    state: &'a mut State,
+    config: &'a Config,
+    snapshot: &'a Snapshot,
+    output: &'a Path,
+    progress: Progress<'a>,
+    outcome: Outcome,
+    last_save: Instant,
+    error: Option<anyhow::Error>,
+    stopped: Option<String>,
+    pace: workers::Pace,
+    llm: &'a dyn Llm,
+}
+
+impl WriteOwner<'_> {
+    fn persist(&mut self) {
+        if let Err(e) = save(self.output, self.state) {
+            warn!(error = %e, "saving state failed");
+            self.error.get_or_insert(e);
+        }
+
+        self.last_save = Instant::now();
+    }
+}
+
+impl Owner<WriteJob, WriteResult> for WriteOwner<'_> {
+    fn prepare(&mut self, slug: &str) -> WriteJob {
+        let job = prepare_job(self.state, self.config, self.snapshot, slug);
+        (self.progress)(&format!("writing {}", self.state.entries[slug].name));
+        job
+    }
+
+    fn limit(&self, _configured: usize) -> usize {
+        self.pace.limit()
+    }
+
+    fn finish(&mut self, slug: &str, result: WriteResult) {
+        if let Some(limit) = self.pace.finished(self.llm.throttled()) {
+            info!(limit, "docs written side by side");
+        }
+
+        let day = today();
+        let tokens = self.state.tokens.entry(day).or_default();
+        tokens.input += result.usage.input;
+        tokens.output += result.usage.output;
+        tokens.calls += result.calls;
+
+        if result.auth_failed {
+            self.stopped = result.outcome.err();
+            self.persist();
+            return;
+        }
+
+        let Some(entry) = self.state.entries.get_mut(slug) else { return };
+        let name = entry.name.clone();
+
+        match result.outcome {
+            Ok(doc) => {
+                entry.what_it_does = Some(clean_model_text(&doc.what_it_does));
+                entry.walkthrough = Some(clean_model_text(&doc.walkthrough)).filter(|w| !w.is_empty());
+                entry.format = DOC_FORMAT;
+                entry.how_it_works = Some(clean_model_text(&doc.how_it_works));
+                entry.doc = DocStatus::Written;
+                entry.error = None;
+                entry.written_at = self
+                    .state
+                    .sources
+                    .iter()
+                    .filter(|s| entry.sources.contains(&s.name))
+                    .filter_map(|s| s.last_commit.as_ref().map(|c| format!("{}@{}", s.name, &c[..c.len().min(12)])))
+                    .collect();
+
+                for (id, fingerprint) in &result.fingerprints {
+                    if let Some(unit) = self.state.units.get_mut(id) {
+                        unit.written_fingerprint = Some(fingerprint.clone());
+                    }
+                }
+
+                self.outcome.written += 1;
+                self.state.overview_stale = true;
+                (self.progress)(&format!("✓ {name}"));
+            }
+            Err(error) => {
+                entry.doc = DocStatus::Failed;
+                entry.error = Some(error.clone());
+                self.outcome.failed += 1;
+                (self.progress)(&format!("✗ {name}: {error}"));
+            }
+        }
+
+        self.state.refresh_unit_states();
+
+        if let Some(entry) = self.state.entries.get(slug) {
+            if let Err(e) = store::write_doc(self.output, entry.kind(), slug, &render_entry(self.state, entry)) {
+                self.error.get_or_insert(e);
+            }
+        }
+
+        self.persist();
+    }
+
+    fn crashed(&mut self, slug: &str, message: String) {
+        warn!(entry = slug, %message, "writer crashed");
+
+        if let Some(entry) = self.state.entries.get_mut(slug) {
+            entry.doc = DocStatus::Failed;
+            entry.error = Some(format!("internal error: {message}"));
+        }
+
+        self.outcome.failed += 1;
+        self.state.refresh_unit_states();
+        self.persist();
+    }
+
+    fn should_stop(&self) -> bool {
+        self.stopped.is_some() || self.error.is_some()
+    }
+
+    fn progress(&mut self, active: &[String], queued: &[String], done: usize, total: usize) {
+        let run = &mut self.state.run;
+        let active_changed = run.active != active;
+        run.active = active.to_vec();
+        run.queue = queued.to_vec();
+        run.done = done as u32;
+        run.total = total as u32;
+
+        // The view must see who is writing now; only plain counter updates wait for the throttle.
+        if active_changed || self.last_save.elapsed() >= Duration::from_millis(300) {
+            self.persist();
+        }
+    }
+}
+
+fn prepare_job(state: &State, config: &Config, snapshot: &Snapshot, slug: &str) -> WriteJob {
+    let entry = &state.entries[slug];
+    let own: Vec<_> = state.units_of(slug).collect();
+    let own_ids: HashSet<String> = own.iter().map(|u| u.id.clone()).collect();
+    let blocks = writer::code_blocks(&snapshot.corpus, &own_ids);
+    let (code, trimmed_note) = writer::assemble_code(&blocks, writer::CODE_BUDGET);
+    let mut allowed: HashSet<String> = own.iter().flat_map(|u| [u.qualified.clone(), u.name.clone()]).collect();
+    let mut systems = Vec::new();
+    let mut neighbours = BTreeSet::new();
+
+    for used in &entry.uses {
+        let Some(other) = state.entries.get(used) else { continue };
+
+        allowed.extend(state.units_of(used).flat_map(|u| [u.qualified.clone(), u.name.clone()]));
+
+        if other.kind() != EntryKind::System {
+            neighbours.insert(other.name.clone());
+            continue;
+        }
+
+        systems.push(UsedSystem {
+            name: other.name.clone(),
+            what_it_does: other.what_it_does.clone(),
+            symbols: called_symbols(state, snapshot, &own_ids, used),
+        });
+    }
+
+    for user in &entry.used_by {
+        if let Some(other) = state.entries.get(user) {
+            neighbours.insert(other.name.clone());
+        }
+    }
+
+    let size = writer_size(state, slug);
+    let changed: Vec<String> = own
+        .iter()
+        .filter(|u| u.written_fingerprint.as_deref() != Some(u.fingerprint.as_str()))
+        .map(|u| u.qualified.clone())
+        .collect();
+    let previous = match (size, &entry.what_it_does, &entry.how_it_works) {
+        (WriterSize::Small, Some(what), Some(how)) => Some((what.clone(), how.clone())),
+        _ => None,
+    };
+    let known: HashSet<String> = state.units.values().flat_map(|u| [u.qualified.clone(), u.name.clone()]).collect();
+    allowed.extend(writer::external_names(&code, &known));
+    let input = WriterInput {
+        name: entry.name.clone(),
+        kind: match entry.kind() {
+            EntryKind::Feature => "feature".into(),
+            EntryKind::System => "system".into(),
+        },
+        code,
+        trimmed_note,
+        entry_points: entry.entry_points.clone(),
+        systems,
+        neighbours: neighbours.into_iter().collect(),
+        previous,
+        previous_walkthrough: entry.walkthrough.clone().unwrap_or_default(),
+        changed,
+    };
+    let (task, model, effort, max_tokens) = match size {
+        WriterSize::Small => (Task::SmallWriter, config.models.small.clone(), Effort::Low, 6000),
+        WriterSize::Full => (Task::Writer, config.models.writer.clone(), Effort::Medium, 12_000),
+    };
+
+    WriteJob {
+        slug: slug.to_string(),
+        request: LlmRequest {
+            task,
+            key: slug.to_string(),
+            model,
+            effort,
+            system: writer::SYSTEM.into(),
+            prompt: writer::prompt(&input),
+            schema: writer::schema(),
+            max_tokens,
+        },
+        allowed,
+        known,
+        fingerprints: own.iter().map(|u| (u.id.clone(), u.fingerprint.clone())).collect(),
+    }
+}
+
+/// The functions of a system this entry actually calls, so the writer can name them.
+fn called_symbols(state: &State, snapshot: &Snapshot, own_ids: &HashSet<String>, system: &str) -> Vec<String> {
+    let corpus = &snapshot.corpus;
+    let mut symbols = BTreeSet::new();
+
+    for id in own_ids {
+        let Some(&u) = corpus.by_id.get(id) else { continue };
+
+        for &v in &snapshot.graph.out[u] {
+            let target = corpus.unit(v);
+
+            if state.units.get(&target.id).and_then(|r| r.entry.as_deref()) == Some(system) {
+                symbols.insert(target.qualified.clone());
+            }
+        }
+    }
+
+    symbols.into_iter().collect()
+}
+
+/// Runs on a worker thread: one call, a check, and one retry that is told what was wrong.
+fn write_entry(llm: &dyn Llm, job: WriteJob) -> WriteResult {
+    let mut usage = Usage::default();
+    let mut calls = 0;
+    let mut request = job.request.clone();
+    let mut last_error = String::new();
+
+    for attempt in 0..2 {
+        calls += 1;
+
+        let problems = match llm.call(&request) {
+            Ok(response) => {
+                usage.input += response.usage.input;
+                usage.output += response.usage.output;
+
+                match writer::parse(response.value) {
+                    Ok(doc) => {
+                        let problems = writer::name_problems(&doc, &job.allowed, &job.known);
+
+                        // Naming real code that another entry owns is harmless: the name becomes
+                        // plain text and the doc stands. Only a name that exists nowhere is worth a
+                        // second call, and a second answer is kept either way rather than lost.
+                        let invented = problems.keys().filter(|name| !writer::is_known_name(name, &job.known)).count();
+
+                        if invented == 0 || attempt == 1 {
+                            if !problems.is_empty() {
+                                info!(entry = %job.slug, invented, names = ?problems.keys().collect::<Vec<_>>(), "kept doc with names it does not own unmarked");
+                            }
+
+                            info!(entry = %job.slug, attempt, "doc written");
+                            let doc = writer::unmark_names(doc, &problems);
+                            return WriteResult { outcome: Ok(doc), auth_failed: false, usage, calls, fingerprints: job.fingerprints };
+                        }
+
+                        problems.into_values().collect()
+                    }
+                    Err(problem) => vec![problem],
+                }
+            }
+            Err(LlmError::Truncated) => {
+                request.max_tokens = request.max_tokens.saturating_mul(2);
+                vec!["the answer was cut off; keep it shorter".to_string()]
+            }
+            Err(e @ (LlmError::Refused(_) | LlmError::InvalidOutput(_))) => vec![e.to_string()],
+            Err(e) => {
+                warn!(entry = %job.slug, error = %e, "writer call failed");
+                let auth_failed = matches!(e, LlmError::Auth(_));
+                return WriteResult { outcome: Err(e.to_string()), auth_failed, usage, calls, fingerprints: job.fingerprints };
+            }
+        };
+
+        last_error = problems.join("; ");
+        warn!(entry = %job.slug, attempt, problems = %last_error, "doc rejected");
+        request.prompt = writer::retry_prompt(&job.request.prompt, &problems);
+    }
+
+    WriteResult { outcome: Err(last_error), auth_failed: false, usage, calls, fingerprints: job.fingerprints }
+}
+
+/// Sorts entries into product areas and groups from their written docs, when the entry list changed
+/// since the last time. One call; a rejected answer gets one retry, then the old placement stays.
+fn assign_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Progress) -> Result<()> {
+    let output = config.output.clone();
+
+    if !state.needs_taxonomy() || state.entries.values().all(|e| e.what_it_does.is_none()) {
+        return Ok(());
+    }
+
+    state.run.phase = "sorting entries into product areas".into();
+    save(&output, state)?;
+    let original = taxonomy::prompt(state);
+    let mut request = LlmRequest {
+        task: Task::Taxonomy,
+        key: "areas".into(),
+        model: config.models.lead.clone(),
+        effort: Effort::Medium,
+        system: taxonomy::SYSTEM.into(),
+        prompt: original.clone(),
+        schema: taxonomy::schema(),
+        max_tokens: 16_000,
+    };
+
+    for attempt in 0..2 {
+        let response = match llm.call(&request) {
+            Ok(response) => response,
+            Err(error) => {
+                warn!(%error, "area assignment failed");
+                progress(&format!("✗ product areas: {error}"));
+                return Ok(());
+            }
+        };
+        state.add_tokens(&today(), response.usage.input, response.usage.output);
+
+        match taxonomy::parse(response.value, state) {
+            Ok(placed) => {
+                for (slug, (area, group)) in placed {
+                    if let Some(entry) = state.entries.get_mut(&slug) {
+                        entry.area = Some(area);
+                        entry.group = group;
+                    }
+                }
+
+                state.taxonomy_from = Some(state.taxonomy_input_hash());
+                state.overview_stale = true;
+
+                for slug in state.sync_areas() {
+                    store::delete_area(&output, &slug)?;
+                }
+
+                render_all(&output, state)?;
+                progress(&format!("✓ product areas: {}", state.areas.len()));
+                return Ok(());
+            }
+            Err(errors) => {
+                warn!(attempt, ?errors, "area assignment rejected");
+
+                if attempt == 1 {
+                    progress(&format!("✗ product areas: {}", errors.join("; ")));
+                } else {
+                    request.prompt = writer::retry_prompt(&original, &errors);
+                }
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Rewrites the page of every area whose entries' plain sections changed. One small call each, from
+/// text only; a failure leaves that page for the next run.
+fn write_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Progress) -> Result<()> {
+    let output = config.output.clone();
+    // (area, its name, the call, what the page is written from, its groups)
+    let mut jobs: Vec<(String, String, LlmRequest, String, Vec<String>)> = Vec::new();
+
+    for slug in state.areas_needing_write() {
+        let name = state.areas[&slug].name.clone();
+        let members = state.area_members(&slug);
+
+        if members.iter().all(|e| e.what_it_does.is_none()) {
+            continue;
+        }
+
+        let request = LlmRequest {
+            task: Task::Area,
+            key: slug.clone(),
+            model: config.models.writer.clone(),
+            effort: Effort::Low,
+            system: area::SYSTEM.into(),
+            prompt: area::prompt(&name, &members),
+            schema: area::schema(),
+            max_tokens: 4000,
+        };
+        let hash = state.area_input_hash(&slug);
+        let groups: Vec<String> = members.iter().filter_map(|e| e.group.clone()).collect();
+
+        jobs.push((slug, name, request, hash, groups));
+    }
+
+    // The pages do not depend on each other, so they are asked for side by side and applied in order.
+    for batch in jobs.chunks(config.workers.max(1)) {
+        state.run.phase = match batch {
+            [(_, name, ..)] => format!("writing area: {name}"),
+            _ => format!("writing {} area pages", batch.len()),
+        };
+        save(&output, state)?;
+
+        let responses: Vec<_> = std::thread::scope(|scope| {
+            let calls: Vec<_> = batch.iter().map(|(_, _, request, ..)| scope.spawn(move || llm.call(request))).collect();
+
+            calls.into_iter().map(|call| call.join().expect("area call panicked")).collect()
+        });
+
+        for ((slug, name, _, hash, groups), response) in batch.iter().zip(responses) {
+            let result = response.map_err(|e| e.to_string()).and_then(|response| {
+                state.add_tokens(&today(), response.usage.input, response.usage.output);
+                area::parse(response.value, &groups.iter().map(String::as_str).collect::<Vec<_>>())
+            });
+            let area = state.areas.get_mut(slug).expect("area listed above");
+
+            match result {
+                Ok((summary, groups)) => {
+                    area.summary = Some(clean_model_text(&summary));
+                    area.groups = groups.into_iter().map(|(name, text)| (name, clean_model_text(&text))).collect();
+                    area.written_from = Some(hash.clone());
+                    area.doc = DocStatus::Written;
+                    state.overview_stale = true;
+                    progress(&format!("✓ area {name}"));
+                }
+                Err(error) => {
+                    area.doc = DocStatus::Failed;
+                    warn!(area = %slug, %error, "area page failed");
+                    progress(&format!("✗ area {name}: {error}"));
+                }
+            }
+
+            store::write_area(&output, slug, &render_area(state, slug))?;
+        }
+    }
+
+    Ok(())
+}
+
+fn overview_request(state: &State, config: &Config) -> LlmRequest {
+    LlmRequest {
+        task: Task::Overview,
+        key: "overview".into(),
+        model: config.models.overview.clone(),
+        effort: Effort::Medium,
+        system: overview::SYSTEM.into(),
+        prompt: overview::prompt(state),
+        schema: overview::schema(),
+        max_tokens: 8000,
+    }
+}
+
+fn apply_overview(state: &mut State, answer: Result<LlmResponse, LlmError>, progress: Progress) {
+    match answer {
+        Ok(response) => {
+            state.add_tokens(&today(), response.usage.input, response.usage.output);
+
+            match overview::parse(response.value) {
+                Ok(mut written) => {
+                    written.summary = clean_model_text(&written.summary);
+                    written.how_it_connects = clean_model_text(&written.how_it_connects);
+                    state.overview = Some(written);
+                    state.overview_stale = false;
+                    progress("✓ overview");
+                }
+                Err(e) => progress(&format!("✗ overview: {e}")),
+            }
+        }
+        Err(e) => progress(&format!("✗ overview: {e}")),
+    }
+}

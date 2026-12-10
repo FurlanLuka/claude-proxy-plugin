@@ -126,7 +126,7 @@ How TypeScript and React get written, distilled from the Decentrl codebase: blan
 ```plaintext
 proxy/
 ├── .github/workflows/
-│   └── release.yml        CI: validates both manifests, tests the hooks, then releases whenever plugin.json's version changes
+│   └── release.yml        CI: validates both manifests, tests the hooks and crew-docs, then releases whenever plugin.json's version changes
 ├── .claude-plugin/
 │   └── plugin.json        manifest — name/description/version/author, rest auto-discovered
 ├── skills/
@@ -148,6 +148,7 @@ proxy/
 │   ├── block-solo-question.sh     denies AskUserQuestion while the marker exists
 │   ├── prompt-solo-marker.sh      a typed /proxy:solo arms the marker; a typed /proxy:pair, /proxy:brainstorm or "stop solo" removes it
 │   └── solo-hooks.test.sh         black-box tests for the hooks and the wiring, run in CI
+├── crew-docs/             Rust CLI that maps repos into feature and system docs and keeps them current — see crew-docs/README.md
 ├── agents/
 │   ├── product.md                scope/usefulness/positioning/UX — advisor, no Edit/Write
 │   ├── architecture.md           system/module design — advisor, no Edit/Write

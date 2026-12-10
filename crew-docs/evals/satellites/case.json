@@ -1,0 +1,17 @@
+{
+  "description": "One capability (learning goals) with four small pieces around it, each in its own folder and started by its own route or job: an admin reminder, a progress picture for emails, a staff list of goals ending soon, and a sync to a messaging tool. Plus one unrelated capability, invoices. A sensible map has goals, at most one entry for the pieces around goals, and invoices: not one entry per piece.",
+  "sources": ["api"],
+  "expect": {
+    "apart": [
+      ["api:src/goals/goals.service.ts#createGoal", "api:src/invoices/invoices.service.ts#createInvoice"],
+      ["api:src/goalReminders/reminders.job.ts#remindAdminsWithoutGoal", "api:src/invoices/invoices.service.ts#createInvoice"]
+    ],
+    "systems": ["api:src/lib/mail.ts#sendEmail"],
+    "features": ["api:src/goals/goals.service.ts#createGoal", "api:src/invoices/invoices.service.ts#createInvoice"],
+    "max_features": 3,
+    "docs": [
+      { "unit": "api:src/goalReminders/reminders.job.ts#remindAdminsWithoutGoal", "any_words": ["remind", "goal"], "mentions": ["remindAdminsWithoutGoal"] }
+    ],
+    "overview_names_all": true
+  }
+}

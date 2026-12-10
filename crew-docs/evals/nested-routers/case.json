@@ -1,0 +1,22 @@
+{
+  "description": "An Express backend whose routes get their full path from nested routers, then an iOS app that names endpoints in an enum. The app's invoice and payment code must join the backend features through those routes, and its device-only settings stay apart.",
+  "sources": ["api", "ios"],
+  "expect": {
+    "together": [
+      ["api:src/invoices/invoices.service.ts#sendToCustomer", "ios:App/Invoices/InvoiceRepository.swift#InvoiceRepository.sendInvoice"],
+      ["api:src/payments/payments.service.ts#refund", "ios:App/Payments/PaymentRepository.swift#PaymentRepository.refund"]
+    ],
+    "apart": [
+      ["api:src/invoices/invoices.service.ts#create", "api:src/payments/payments.service.ts#applyPayment"],
+      ["ios:App/Settings/AppearanceSettingsView.swift#AppearanceSettingsView", "ios:App/Invoices/InvoiceListView.swift#InvoiceListView"],
+      ["ios:App/Settings/AppearanceSettingsView.swift#AppearanceSettingsView", "api:src/payments/payments.service.ts#refund"]
+    ],
+    "systems": ["api:src/lib/email.ts#sendEmail"],
+    "features": ["api:src/payments/payments.service.ts#refund", "ios:App/Settings/AppearanceSettingsView.swift#AppearanceSettingsView"],
+    "docs": [
+      { "unit": "api:src/payments/payments.service.ts#refund", "any_words": ["refund", "payment"], "mentions": ["refund"] },
+      { "unit": "api:src/invoices/invoices.service.ts#sendToCustomer", "any_words": ["invoice"], "mentions": ["sendToCustomer"] }
+    ],
+    "overview_names_all": true
+  }
+}
