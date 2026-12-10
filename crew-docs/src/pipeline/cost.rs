@@ -62,8 +62,12 @@ pub fn lead_cost(models: &Models, prompt_chars: usize, candidates: usize) -> f64
     let chunks = prompt_chars.div_ceil(lead::CHUNK_CHARS).max(1) as f64;
     let input = prompt_chars as f64 / CHARS_PER_TOKEN + chunks * lead::SYSTEM.len() as f64;
     let output = candidates as f64 * LEAD_OUTPUT_PER_CANDIDATE;
-    // Priced whether or not it runs: the parts are cut differently from this size estimate.
-    let reconcile = dollars(&models.lead, RECONCILE_INPUT_TOKENS, RECONCILE_OUTPUT_TOKENS);
+    // The join step runs when the groups need more than one part. Parts are cut from the groups' own
+    // size, not this prompt's, so anything past half a part counts as possibly two.
+    let reconcile = match prompt_chars * 2 > lead::CHUNK_CHARS {
+        true => dollars(&models.lead, RECONCILE_INPUT_TOKENS, RECONCILE_OUTPUT_TOKENS),
+        false => 0.0,
+    };
 
     (dollars(&models.lead, input, output) + reconcile) * RETRY_FACTOR
 }
@@ -345,7 +349,11 @@ mod tests {
     fn the_join_step_and_renames_are_priced() {
         let models = Models::default();
 
-        assert!(lead_cost(&models, 1, 1) > dollars(&models.lead, RECONCILE_INPUT_TOKENS, RECONCILE_OUTPUT_TOKENS));
+        let join = dollars(&models.lead, RECONCILE_INPUT_TOKENS, RECONCILE_OUTPUT_TOKENS) * RETRY_FACTOR;
+        let small = lead::CHUNK_CHARS / 2;
+
+        assert!(lead_cost(&models, small, 1) < join, "one small part has no join step");
+        assert!(lead_cost(&models, small + 1, 1) - lead_cost(&models, small, 1) > join * 0.99);
         assert_eq!(rename_cost(&models, 0), 0.0);
         assert!(rename_cost(&models, 3) > rename_cost(&models, 1));
     }

@@ -215,14 +215,12 @@ impl<'a> Server<'a> {
         let fetch_error = (!failures.is_empty()).then(|| failures.join("; "));
         let blocked = failures.len() == self.config.sources.len() || missing > 0;
         self.update(|s| {
-            s.fetch_error = fetch_error.clone();
+            s.fetch_error = fetch_error;
 
             if blocked {
                 s.last_result = "could not fetch the repos".into();
-                s.last_error = fetch_error;
-            } else if s.last_result == "could not fetch the repos" {
+            } else if s.last_result == "could not fetch the repos" && failures.is_empty() {
                 s.last_result = "fetching works again".into();
-                s.last_error = None;
             }
         });
 

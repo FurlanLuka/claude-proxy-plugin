@@ -153,6 +153,8 @@ fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Resul
 
 /// Fewest entries an area is assumed to hold when pricing a sorting that may add areas.
 const ENTRIES_PER_AREA_GUESS: usize = 4;
+/// The sorting prompt expects 3 to 10 areas for a typical product.
+const MAX_AREAS_GUESS: usize = 10;
 
 /// Asks before writing docs whose cost was not already approved with the boundaries, and before the
 /// writing that follows them (areas, overview), which runs even when no doc is pending.
@@ -171,7 +173,7 @@ fn check_write_cost(state: &State, config: &Config, options: &ScanOptions) -> Re
         // A doc written or a new sorting can change any area's page, and a sorting can add areas.
         areas: match pending.is_empty() && !state.needs_taxonomy() {
             true => state.areas_needing_write().len(),
-            false => state.areas.len().max(state.entries.len().div_ceil(ENTRIES_PER_AREA_GUESS)).max(1),
+            false => state.areas.len().max(state.entries.len().div_ceil(ENTRIES_PER_AREA_GUESS).min(MAX_AREAS_GUESS)).max(1),
         },
     };
     let dollars = cost::writer_cost(&config.models, lines) + cost::tail_cost(&config.models, &tail);
