@@ -10,7 +10,7 @@ Branch: `claude/crew-docs`. No pull request is open. The developer has not asked
 
 ## State of the code
 
-- `cargo test` passes (149 unit, 5 CLI, 26 scan tests) and `cargo clippy --all-targets` is clean.
+- `cargo test` passes and `cargo clippy --all-targets` is clean.
 - `cargo test` rebuilds `target/debug/crew-docs` (the CLI tests need it), so do not run it while a scan is using that binary.
 - Live model calls need `ANTHROPIC_API_KEY`. It is not in the repo and must not be added to it.
 
@@ -71,6 +71,14 @@ Reported and left for a decision:
 - `write.rs` (about 700 lines) and `decisions.rs` (about 1,000) mix concerns and could be split like `scan.rs` was.
 - The log has no run id, and the live view words a few things differently from the Markdown docs ("repos" and "sources").
 - `crew-docs eval` is a contributor command shown in the user-facing help.
+
+## Second look (same day, after the review)
+
+- `map/second_look.rs` and `agents/checker.rs`. Runs inside every scan after boundaries and before docs, on the entries that scan drew: TypeSafe's Jev decides when `TYPESAFE_API_KEY` is set, with the file's folder backing a fairly sure answer; without the key a stricter folder rule decides alone (on the 89-doc map it proposed 62 moves, mostly small fragments; a looser version moved files wrongly in flat folders). `crew-docs second-look [--apply]` runs it over a finished map.
+- Measured on the 89-doc map, names and paths only: Jev agrees with the lead on the product area 93% of the time; on "same entry or not" it ranks well (0.83) but under-merges, so it does not draw boundaries; on feature or system it is no better than always answering feature. As a second look it proposed 63 file moves and 3 merges in 40 seconds for about nine cents; read by name, about 58 of the moves look right and none clearly wrong. 51 of the 63 are also backed by the folder rule.
+- Not run live inside a scan yet: tests with a scripted decision model cover that path. Live, it was applied with Jev to a copy of the finished map: 60 files moved, 2 pairs merged, 89 entries became 87, 56 docs marked for rewrite, no unit or link left pointing at a missing entry, and the merged entries' pages removed.
+- Known gaps: Jev's answers vary a little between runs (60 to 63 moves, 1 to 3 merges on the same map). A moved file's top-level code (imports) stays with the entry it came from. The folder rule alone can follow a folder whose majority is itself misplaced.
+- The scripts and results of the benchmark are outside the repo, in `scan-out/bench/` beside the test clones.
 
 ## Still open
 

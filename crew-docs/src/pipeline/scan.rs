@@ -18,6 +18,7 @@ use crate::map::catchup;
 use crate::map::coverage;
 use crate::map::decisions::{self, CandidateInfo, Plan};
 use crate::map::model::{RunStatus, State, TokenDay};
+use crate::map::second_look;
 use crate::map::store;
 use crate::parse::units::UnitParser;
 use crate::pipeline::cost;
@@ -111,6 +112,7 @@ fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Resul
     }
 
     set_phase(output, state, "drawing boundaries")?;
+    let settled_before: BTreeSet<String> = state.settled_entries().map(|e| e.slug.clone()).collect();
     map_sources(state, config, &snapshot, options)?;
 
     for (slug, kind) in catchup::remove_empty_entries(state) {
@@ -120,6 +122,12 @@ fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Resul
     }
 
     finish_map(state, config, &snapshot)?;
+
+    let drawn: BTreeSet<String> = state.settled_entries().map(|e| e.slug.clone()).filter(|slug| !settled_before.contains(slug)).collect();
+
+    if take_second_look(state, config, options, &drawn)? {
+        finish_map(state, config, &snapshot)?;
+    }
 
     for slug in state.sync_areas() {
         store::delete_area(output, &slug)?;
@@ -147,6 +155,40 @@ fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Resul
 
     write::render_all(output, state)?;
     Ok(outcome)
+}
+
+/// Checks the entries this run drew, before any doc is written for them: a file that reads as another
+/// entry's is moved, and two entries that read as one are merged. Entries from earlier runs are never
+/// changed, so a scan that draws nothing asks nothing. Returns whether anything moved.
+fn take_second_look(state: &mut State, config: &Config, options: &ScanOptions, drawn: &BTreeSet<String>) -> Result<bool> {
+    if drawn.len() < 2 {
+        return Ok(false);
+    }
+
+    set_phase(&config.output, state, "taking a second look at the boundaries")?;
+    let report = second_look::look(state, options.checker, Some(drawn), config.workers);
+    info!(
+        with_checker = options.checker.is_some(),
+        questions = report.questions,
+        flagged = report.flagged.len(),
+        moves = report.moves.len(),
+        merges = report.merges.len(),
+        stopped = ?report.stopped,
+        "second look"
+    );
+
+    if let Some(reason) = &report.stopped {
+        (options.progress)(&format!("second look: stopped asking the decision model ({reason}); kept what it had answered"));
+    }
+
+    if report.moves.is_empty() && report.merges.is_empty() {
+        return Ok(false);
+    }
+
+    second_look::apply_to_map(state, &report, &config.output)?;
+
+    (options.progress)(&format!("second look: moved {} files, merged {} pairs of entries", report.moves.len(), report.merges.len()));
+    Ok(true)
 }
 
 /// Fewest entries an area is assumed to hold when pricing a sorting that may add areas.

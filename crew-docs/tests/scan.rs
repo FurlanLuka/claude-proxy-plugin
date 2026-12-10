@@ -400,7 +400,7 @@ fn network_errors_are_not_retried_by_the_writer_and_a_bad_key_stops_the_run() {
     let llm = fake();
     llm.fail(Task::Writer, &export, vec![Failure::Error(LlmError::Auth("revoked".into()))]);
     let quiet = |_: &str| {};
-    let error = crew_docs::pipeline::scan::run(&config, &crew_docs::pipeline::run::ScanOptions { llm: Some(&llm), progress: &quiet, gate: None, part_chars: None })
+    let error = crew_docs::pipeline::scan::run(&config, &crew_docs::pipeline::run::ScanOptions { llm: Some(&llm), progress: &quiet, gate: None, part_chars: None, checker: None })
         .unwrap_err();
     let state = fixture.state();
 
@@ -521,7 +521,7 @@ fn declining_the_estimate_spends_nothing_and_approving_asks_once() {
     let no = |_: &str| false;
     let gate = CostGate::new(0.0, &no);
 
-    let error = run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None }).unwrap_err();
+    let error = run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None, checker: None }).unwrap_err();
 
     assert!(format!("{error:#}").contains('$'), "{error:#}");
     assert!(llm.calls().is_empty());
@@ -533,7 +533,7 @@ fn declining_the_estimate_spends_nothing_and_approving_asks_once() {
         true
     };
     let gate = CostGate::new(0.0, &yes);
-    run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None }).unwrap();
+    run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None, checker: None }).unwrap();
 
     let asked = questions.lock().unwrap().clone();
     assert_eq!(asked.len(), 1, "the backfill is priced once, up front: {asked:?}");
@@ -552,6 +552,101 @@ fn include_maps_only_the_chosen_files() {
     let state = fixture.state();
     assert!(!state.units.is_empty());
     assert!(state.units.values().all(|u| u.path == "reminders.js"), "{:?}", state.units.keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn a_file_pulled_in_by_its_caller_goes_back_to_its_folders_entry_before_any_doc_is_written() {
+    let fixture = Fixture::task_app();
+    crew_docs::git::test_support::init_repo(
+        &fixture.repo("shop"),
+        "main",
+        &[
+            ("routes.js", "app.post('/orders', placeOrder)\napp.post('/invoices', createInvoice)\n"),
+            ("orders/place.js", "function placeOrder() {\n  checkStock()\n  reserve()\n  formatReceipt()\n}\n\nfunction checkStock() {\n  return db()\n}\n\nfunction reserve() {\n  return db()\n}\n"),
+            ("billing/invoice.js", "function createInvoice() {\n  step0()\n  step1()\n  step2()\n  step3()\n  step4()\n  step5()\n  step6()\n  step7()\n  step8()\n  step9()\n  step10()\n  step11()\n  step12()\n  step13()\n  step14()\n  step15()\n  step16()\n  step17()\n  step18()\n  step19()\n  step20()\n  step21()\n  step22()\n  step23()\n  step24()\n  step25()\n  step26()\n  step27()\n  step28()\n  step29()\n  db()\n}\n"),
+            // Only the orders feature calls it, so the call graph hands it to orders.
+            ("billing/receipt.js", "function formatReceipt() {\n  return 'receipt'\n}\n"),
+        ],
+    );
+    let config = fixture.config(&["shop"], 3);
+    let llm = fake();
+    scan(&config, Some(&llm));
+    let owner = fixture.owner("billing/receipt.js#formatReceipt");
+
+    assert_eq!(owner, fixture.owner("billing/invoice.js#createInvoice"));
+    assert_ne!(owner, fixture.owner("orders/place.js#placeOrder"));
+    // Moved before writing: each entry's doc was written once, with the file already in place.
+    let writers = llm.calls().iter().filter(|c| c.task == Task::Writer).count();
+    assert_eq!(writers, fixture.state().entries.len());
+
+    llm.clear_calls();
+    scan(&config, Some(&llm));
+
+    assert!(llm.calls().is_empty(), "{:?}", tasks(&llm.calls()));
+    assert_eq!(fixture.owner("billing/receipt.js#formatReceipt"), owner);
+}
+
+/// A shop with an orders feature and a billing feature, and one billing file only orders calls.
+fn shop(fixture: &Fixture) -> crew_docs::config::Config {
+    let invoice = format!("function createInvoice() {{\n{}  db()\n}}\n", "  step()\n".repeat(60));
+    let receipt = format!("function formatReceipt() {{\n{}  return 'receipt'\n}}\n", "  line()\n".repeat(40));
+    let place = format!("function placeOrder() {{\n{}  formatReceipt()\n}}\n", "  reserve()\n".repeat(60));
+
+    crew_docs::git::test_support::init_repo(
+        &fixture.repo("shop"),
+        "main",
+        &[
+            ("routes.js", "app.post('/orders', placeOrder)\napp.post('/invoices', createInvoice)\n"),
+            ("orders/place.js", place.as_str()),
+            ("billing/invoice.js", invoice.as_str()),
+            ("billing/receipt.js", receipt.as_str()),
+        ],
+    );
+
+    fixture.config(&["shop"], 3)
+}
+
+#[test]
+fn the_decision_model_is_asked_once_about_new_entries_and_never_again() {
+    let fixture = Fixture::task_app();
+    let config = shop(&fixture);
+    let (llm, checker) = (fake(), crew_docs::testing::ScriptedChecker::new());
+    let billing = "billing/invoice.js#createInvoice";
+    // Its doc fails on the first scan, so the entry is still unwritten on the second.
+    let probe = Fixture::task_app();
+    scan(&shop(&probe), Some(&fake()));
+    llm.fail(Task::Writer, &probe.owner(billing), vec![Failure::Error(LlmError::Refused("x".into())), Failure::Error(LlmError::Refused("x".into()))]);
+
+    common::scan_checked(&config, &llm, &checker);
+    let asked = checker.asked();
+    let owner = fixture.owner("billing/receipt.js#formatReceipt");
+
+    // 42 lines in a folder billing does not plainly own (60%): only the decision model moves it.
+    assert!(asked > 0);
+    assert_eq!(owner, fixture.owner(billing));
+    assert_eq!(fixture.state().entries[&owner].doc, DocStatus::Failed);
+
+    common::scan_checked(&config, &llm, &checker);
+
+    assert_eq!(checker.asked(), asked, "entries from an earlier scan are not asked about again, written or not");
+    assert_eq!(fixture.owner("billing/receipt.js#formatReceipt"), owner);
+    assert_eq!(fixture.state().entries[&owner].doc, DocStatus::Written);
+}
+
+#[test]
+fn a_decision_model_that_refuses_its_key_is_dropped_and_the_scan_finishes() {
+    let fixture = Fixture::task_app();
+    let config = shop(&fixture);
+    let (llm, checker) = (fake(), crew_docs::testing::ScriptedChecker::refusing_its_key());
+
+    let said = common::scan_checked(&config, &llm, &checker);
+    let state = fixture.state();
+
+    assert_eq!(checker.asked(), 1, "one refusal is enough");
+    assert!(said.iter().any(|line| line.contains("stopped asking the decision model")), "{said:?}");
+    assert!(state.entries.values().all(|e| e.doc == DocStatus::Written));
+    // Nothing was answered, so nothing moved.
+    assert_eq!(fixture.owner("billing/receipt.js#formatReceipt"), fixture.owner("orders/place.js#placeOrder"));
 }
 
 #[test]
@@ -582,7 +677,7 @@ fn a_narrower_include_on_an_existing_map_is_refused_and_deletes_nothing() {
 
     config.sources[0].include = vec!["reminders.js".into()];
     let quiet = |_: &str| {};
-    let error = crew_docs::pipeline::scan::run(&config, &crew_docs::pipeline::run::ScanOptions { llm: None, progress: &quiet, gate: None, part_chars: None })
+    let error = crew_docs::pipeline::scan::run(&config, &crew_docs::pipeline::run::ScanOptions { llm: None, progress: &quiet, gate: None, part_chars: None, checker: None })
         .unwrap_err()
         .to_string();
 
@@ -633,7 +728,7 @@ fn with_nothing_left_in_the_budget_even_the_overview_is_not_written() {
     let llm = fake();
     let quiet = |_: &str| {};
 
-    let error = crew_docs::pipeline::scan::run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None })
+    let error = crew_docs::pipeline::scan::run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None, checker: None })
         .unwrap_err();
 
     assert!(error.downcast_ref::<SpendRefused>().is_some(), "{error:#}");
@@ -657,7 +752,7 @@ fn with_nothing_left_in_the_budget_renamed_code_is_not_asked_about() {
     let llm = fake();
     let quiet = |_: &str| {};
 
-    let error = crew_docs::pipeline::scan::run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None })
+    let error = crew_docs::pipeline::scan::run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None, checker: None })
         .unwrap_err();
 
     assert!(error.downcast_ref::<SpendRefused>().is_some(), "{error:#}");

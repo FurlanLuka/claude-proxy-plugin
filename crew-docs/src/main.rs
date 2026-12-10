@@ -4,11 +4,13 @@ use std::process::ExitCode;
 use anyhow::{bail, Context, Result};
 use clap::{Parser, Subcommand};
 
+use crew_docs::agents::checker::{Checker, Jev, KEY_VARIABLE};
 use crew_docs::agents::client::Client;
 use crew_docs::agents::llm::Llm;
 use crew_docs::config;
 use crew_docs::eval;
 use crew_docs::logging;
+use crew_docs::map::second_look;
 use crew_docs::map::store;
 use crew_docs::pipeline::cost::CostGate;
 use crew_docs::pipeline::inspect;
@@ -80,6 +82,17 @@ enum Command {
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
     },
+    /// Take a second look at a finished map with a decision model: files that read as another
+    /// entry's, and entries that read as one. Prints what it would change; changes nothing without
+    /// --apply. Uses TYPESAFE_API_KEY when set, and goes by folders alone when not.
+    SecondLook {
+        #[arg(long)]
+        config: Option<PathBuf>,
+        /// Move the files and merge the entries it is sure about. Their docs are written again on the
+        /// next scan.
+        #[arg(long)]
+        apply: bool,
+    },
     /// Run the prompt evals against the real model.
     Eval {
         /// Folder of eval cases.
@@ -92,6 +105,18 @@ enum Command {
         #[arg(long, default_value_t = 1)]
         runs: u32,
     },
+}
+
+/// The decision model for the second look, when its key is set. Without one the second look goes by
+/// folders alone, and says so once.
+fn decision_model() -> Option<Jev> {
+    let checker = Jev::from_env();
+
+    if checker.is_none() {
+        eprintln!("{KEY_VARIABLE} is not set: the second look at new boundaries goes by folders alone.");
+    }
+
+    checker
 }
 
 /// Yes only when someone at a terminal says so; with no terminal the run stops and says how to go on.
@@ -137,6 +162,7 @@ fn run(cli: Cli) -> Result<bool> {
             }
 
             let client = if map_only { None } else { Some(Client::from_env()?) };
+            let checker = if map_only { None } else { decision_model() };
             logging::init(&config.output)?;
             let view = if no_view { None } else { Some(View::start(config.output.clone(), port)?) };
 
@@ -149,7 +175,7 @@ fn run(cli: Cli) -> Result<bool> {
             let gate = CostGate::new(ASK_ABOVE_DOLLARS, &ask);
             let summary = scan::run(
                 &config,
-                &ScanOptions { llm: client.as_ref().map(|c| c as &dyn Llm), progress: &progress, gate: Some(&gate), part_chars: None },
+                &ScanOptions { llm: client.as_ref().map(|c| c as &dyn Llm), progress: &progress, gate: Some(&gate), part_chars: None, checker: checker.as_ref().map(|c| c as &dyn Checker) },
             )?;
 
             eprintln!(
@@ -191,7 +217,8 @@ fn run(cli: Cli) -> Result<bool> {
             let client = Client::from_env()?;
             let config = serve::prepare(&cwd, config.as_deref())?;
             logging::init(&config.output)?;
-            let mut server = Server::new(config.clone(), budget, &client);
+            let checker = decision_model();
+            let mut server = Server::new(config.clone(), budget, &client).with_checker(checker.as_ref().map(|c| c as &dyn Checker));
             let view = View::serve(config.output.clone(), config.server.listen, &config.server.hosts, server.status())?;
 
             if config.server.listen.ip().is_unspecified() {
@@ -224,6 +251,43 @@ fn run(cli: Cli) -> Result<bool> {
             let view = View::start(config.output.clone(), port)?;
             eprintln!("view: {} (Ctrl-C to stop; agents: {}mcp)", view.url(), view.url());
             view.wait();
+            Ok(true)
+        }
+        Command::SecondLook { config, apply } => {
+            let config = config::load(&cwd, config.as_deref())?;
+            let Some(mut state) = store::load(&config.output)? else {
+                bail!("no map in {}: run crew-docs scan first", config.output.display());
+            };
+            let checker = decision_model();
+            let report = second_look::look(&state, checker.as_ref().map(|c| c as &dyn Checker), None, config.workers);
+            let name = |slug: &str| state.entries.get(slug).map(|e| e.name.clone()).unwrap_or_else(|| slug.to_string());
+
+            println!("{} questions asked. {} files read as another entry's; {} sure enough to move.\n", report.questions, report.flagged.len(), report.moves.len());
+
+            if let Some(reason) = &report.stopped {
+                println!("Stopped asking the decision model early: {reason}.\n");
+            }
+            println!("Files to move:");
+
+            for m in &report.moves {
+                let why = if m.folder_agrees { ", and its folder mostly belongs there" } else { "" };
+                println!("- {}:{} ({} lines)\n    from: {}\n    to:   {} ({:.0}% sure{why})", m.source, m.path, m.lines, name(&m.from), name(&m.to), m.confidence * 100.0);
+            }
+
+            println!("\nEntries to merge:");
+
+            for merge in &report.merges {
+                println!("- {} <- {} ({:.0}% sure)", name(&merge.into), name(&merge.other), merge.probability * 100.0);
+            }
+
+            if apply {
+                second_look::apply_to_map(&mut state, &report, &config.output)?;
+                store::save_state(&config.output, &state)?;
+                println!("\nApplied. The next scan writes the docs of the entries that changed.");
+            } else {
+                println!("\nNothing was changed. Run again with --apply to make these changes.");
+            }
+
             Ok(true)
         }
         Command::Eval { dir, case, runs } => {

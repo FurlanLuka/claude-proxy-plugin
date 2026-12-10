@@ -8,6 +8,7 @@ use std::path::Path;
 use anyhow::{Context, Result};
 use tracing::{error, info, warn};
 
+use crate::agents::checker::Checker;
 use crate::agents::llm::Llm;
 use crate::config::{self, Config};
 use crate::git;
@@ -41,6 +42,8 @@ pub struct Server<'a> {
     config: Config,
     budget: f64,
     llm: &'a dyn Llm,
+    /// A decision model for the second look at new boundaries, when one is set up.
+    checker: Option<&'a dyn Checker>,
     status: SharedStatus,
     last_attempt: Option<Attempt>,
     paused_in: Option<String>,
@@ -67,7 +70,12 @@ impl<'a> Server<'a> {
             ..ServerStatus::default()
         });
 
-        Self { config, budget, llm, status, last_attempt: None, paused_in: None, checking_heads: Vec::new() }
+        Self { config, budget, llm, checker: None, status, last_attempt: None, paused_in: None, checking_heads: Vec::new() }
+    }
+
+    pub fn with_checker(mut self, checker: Option<&'a dyn Checker>) -> Self {
+        self.checker = checker;
+        self
     }
 
     pub fn status(&self) -> SharedStatus {
@@ -235,7 +243,7 @@ impl<'a> Server<'a> {
         let progress = |line: &str| eprintln!("{line}");
         let result = scan::run(
             &self.config,
-            &ScanOptions { llm: Some(self.llm), progress: &progress, gate: Some(&gate), part_chars: None },
+            &ScanOptions { llm: Some(self.llm), progress: &progress, gate: Some(&gate), part_chars: None, checker: self.checker },
         );
 
         match result {

@@ -190,7 +190,7 @@ pub fn run_case(dir: &Path, llm: &dyn Llm, models: &Models) -> Result<(Vec<Check
         max_workers: 9,
         server: Default::default(),
     };
-    scan::run(&config, &ScanOptions { llm: Some(&recording), progress: &quiet, gate: None, part_chars: case.part_chars })?;
+    scan::run(&config, &ScanOptions { llm: Some(&recording), progress: &quiet, gate: None, part_chars: case.part_chars, checker: None })?;
     let first = crate::map::store::load(&config.output)?.context("first scan saved no map")?;
     let mut last = first.clone();
 
@@ -209,7 +209,7 @@ pub fn run_case(dir: &Path, llm: &dyn Llm, models: &Models) -> Result<(Vec<Check
             commit_all(&source.path, "change")?;
         }
 
-        scan::run(&config, &ScanOptions { llm: Some(&recording), progress: &quiet, gate: None, part_chars: case.part_chars })?;
+        scan::run(&config, &ScanOptions { llm: Some(&recording), progress: &quiet, gate: None, part_chars: case.part_chars, checker: None })?;
         last = crate::map::store::load(&config.output)?.context("second scan saved no map")?;
     }
 

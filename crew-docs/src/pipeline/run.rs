@@ -4,6 +4,7 @@ use std::path::Path;
 
 use anyhow::Result;
 
+use crate::agents::checker::Checker;
 use crate::agents::llm::Llm;
 use crate::graph::entry_points::EntryPoint;
 use crate::graph::links::SignalMatch;
@@ -24,6 +25,8 @@ pub struct ScanOptions<'a> {
     /// Size of one boundary part in characters; `None` uses `lead::CHUNK_CHARS`. Evals set it low so a
     /// small fixture is decided in several parts, as a large repo is.
     pub part_chars: Option<usize>,
+    /// A decision model for the second look at new boundaries; `None` goes by folders alone.
+    pub checker: Option<&'a dyn Checker>,
 }
 
 /// Everything parsed from the sources at their current heads, shared by the mapping and writing steps.

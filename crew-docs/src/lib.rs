@@ -24,11 +24,13 @@ pub mod map {
     pub mod evidence;
     pub mod model;
     pub mod render;
+    pub mod second_look;
     pub mod store;
 }
 
 pub mod agents {
     pub mod area;
+    pub mod checker;
     pub mod client;
     pub mod lead;
     pub mod llm;

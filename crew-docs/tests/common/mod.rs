@@ -104,7 +104,17 @@ impl Fixture {
 
 pub fn scan(config: &Config, llm: Option<&dyn Llm>) -> ScanSummary {
     let quiet = |_: &str| {};
-    scan::run(config, &ScanOptions { llm, progress: &quiet, gate: None, part_chars: None }).unwrap()
+    scan::run(config, &ScanOptions { llm, progress: &quiet, gate: None, part_chars: None, checker: None }).unwrap()
+}
+
+/// A scan with the scripted model and a decision model for the second look. Returns what the scan
+/// reported as it went.
+pub fn scan_checked(config: &Config, llm: &ScriptedLlm, checker: &crew_docs::testing::ScriptedChecker) -> Vec<String> {
+    let said = std::sync::Mutex::new(Vec::new());
+    let progress = |line: &str| said.lock().unwrap().push(line.to_string());
+
+    scan::run(config, &ScanOptions { llm: Some(llm), progress: &progress, gate: None, part_chars: None, checker: Some(checker) }).unwrap();
+    said.into_inner().unwrap()
 }
 
 pub fn writer_keys(calls: &[Call]) -> Vec<String> {

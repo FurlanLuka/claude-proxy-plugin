@@ -206,3 +206,63 @@ fn rename(prompt: &str) -> Value {
 
     json!({ "pairs": pairs })
 }
+
+/// A stand-in for the decision model. It places a file with the entry whose code mostly sits in the
+/// file's folder, never finds two entries to be one, counts what it is asked, and can be told to
+/// refuse its key.
+#[derive(Default)]
+pub struct ScriptedChecker {
+    asked: std::sync::atomic::AtomicUsize,
+    refuse: bool,
+}
+
+impl ScriptedChecker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn refusing_its_key() -> Self {
+        Self { refuse: true, ..Self::default() }
+    }
+
+    pub fn asked(&self) -> usize {
+        self.asked.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn count(&self) -> Result<(), crate::agents::checker::CheckError> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+        match self.refuse {
+            true => Err(crate::agents::checker::CheckError::Denied(401)),
+            false => Ok(()),
+        }
+    }
+}
+
+impl crate::agents::checker::Checker for ScriptedChecker {
+    fn probability(&self, _: &Value, _: &str) -> Result<f64, crate::agents::checker::CheckError> {
+        self.count().map(|()| 0.0)
+    }
+
+    fn choose(
+        &self,
+        state: &Value,
+        _: &str,
+        options: &std::collections::BTreeMap<String, String>,
+    ) -> Result<crate::agents::checker::Choice, crate::agents::checker::CheckError> {
+        self.count()?;
+        let file = state["file"].as_str().unwrap_or("");
+        let folder = format!(":{}", file.rsplit_once('/').map(|(folder, _)| folder).unwrap_or(""));
+        // An entry's folders are listed largest first: the entry that lists this one earliest owns it.
+        let place = |description: &str| description.split("Code in: ").nth(1).and_then(|listed| listed.split(", ").position(|f| f.ends_with(&folder)));
+        let option = options
+            .iter()
+            .filter_map(|(slug, description)| Some((place(description)?, slug)))
+            .min()
+            .map(|(_, slug)| slug.clone())
+            .or_else(|| options.keys().next().cloned())
+            .expect("an option");
+
+        Ok(crate::agents::checker::Choice { option, confidence: 0.95 })
+    }
+}
