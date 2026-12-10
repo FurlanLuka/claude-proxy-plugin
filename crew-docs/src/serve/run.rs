@@ -104,6 +104,7 @@ impl<'a> Server<'a> {
     /// One check at `now_ms` (UTC milliseconds), which also decides the budget's month.
     pub fn check(&mut self, now_ms: u64) -> Checked {
         let month = month_of(now_ms);
+        self.checking_heads.clear();
 
         if self.paused_in.as_deref().is_some_and(|paused| paused != month) {
             info!(month, "a new month: the budget pause is over");
@@ -219,6 +220,9 @@ impl<'a> Server<'a> {
             if blocked {
                 s.last_result = "could not fetch the repos".into();
                 s.last_error = fetch_error;
+            } else if s.last_result == "could not fetch the repos" {
+                s.last_result = "fetching works again".into();
+                s.last_error = None;
             }
         });
 
