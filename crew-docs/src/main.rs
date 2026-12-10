@@ -216,7 +216,11 @@ fn run(cli: Cli) -> Result<bool> {
                 bail!("no map in {}: run crew-docs scan first", config.output.display());
             }
 
-            logging::init(&config.output)?;
+            // Browsing must work on a map nobody may write to; the log is for agents' searches only.
+            if let Err(e) = logging::init(&config.output) {
+                eprintln!("not logging searches: {e:#}");
+            }
+
             let view = View::start(config.output.clone(), port)?;
             eprintln!("view: {} (Ctrl-C to stop; agents: {}mcp)", view.url(), view.url());
             view.wait();

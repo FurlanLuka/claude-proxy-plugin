@@ -168,7 +168,7 @@ fn first_section(text: &str, headings: &[&str]) -> String {
 
 /// About `SNIPPET_CHARS` of text around the first mention of a query word below the title.
 fn snippet(text: &str, words: &[String]) -> String {
-    let body: String = without_generated(text).lines().skip(1).collect::<Vec<_>>().join(" ");
+    let body: String = without_header(text).lines().skip(1).collect::<Vec<_>>().join(" ");
     let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = flat.to_lowercase();
     // Lowercasing can change byte lengths; fall back to the start when the offsets would not line up.
@@ -191,22 +191,16 @@ fn snippet(text: &str, words: &[String]) -> String {
     }
 }
 
-/// The doc without the script's header block (kind, area, sources, commit), which every doc shares and
-/// which says nothing a snippet should.
-fn without_generated(text: &str) -> String {
-    let mut kept = Vec::new();
-    let mut inside = false;
+const GENERATED_OPEN: &str = "<!-- crew-docs:generated -->";
+const GENERATED_CLOSE: &str = "<!-- /crew-docs:generated -->";
 
-    for line in text.lines() {
-        match line.trim() {
-            "<!-- crew-docs:generated -->" => inside = true,
-            "<!-- /crew-docs:generated -->" => inside = false,
-            _ if !inside => kept.push(line),
-            _ => {}
-        }
-    }
+/// The doc without its first generated block, the header (kind, area, sources, commit) every doc
+/// shares. Later generated blocks (files, connections) stay: a search may match there.
+fn without_header(text: &str) -> String {
+    let Some(open) = text.find(GENERATED_OPEN) else { return text.to_string() };
+    let Some(close) = text[open..].find(GENERATED_CLOSE) else { return text.to_string() };
 
-    kept.join("\n")
+    format!("{}{}", &text[..open], &text[open + close + GENERATED_CLOSE.len()..])
 }
 
 fn shorten(text: &str, max: usize) -> String {
@@ -288,6 +282,18 @@ mod tests {
         let hit = &search(&docs, "organization", 1)[0];
 
         assert!(hit.snippet.starts_with("## What it does An organization invites"), "{}", hit.snippet);
+    }
+
+    #[test]
+    fn the_snippet_finds_matches_in_later_generated_blocks() {
+        let filler = "word ".repeat(100);
+        let text = format!("# Invites\n\n{GENERATED_OPEN}\nFeature\n{GENERATED_CLOSE}\n\n## What it does\n\n{filler}\n\n{GENERATED_OPEN}\n## Files\n\n- invites.ts#sendInvite\n{GENERATED_CLOSE}\n");
+        let unclosed = format!("# Broken\n\n{GENERATED_OPEN}\n\n## What it does\n\nsendInvite here\n");
+        let docs = vec![parse_doc("features/invites.md".into(), "feature", text), parse_doc("features/broken.md".into(), "feature", unclosed)];
+
+        let hits = search(&docs, "sendinvite", 2);
+
+        assert!(hits.iter().all(|h| h.snippet.to_lowercase().contains("sendinvite")), "{hits:?}");
     }
 
     #[test]

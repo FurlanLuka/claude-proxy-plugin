@@ -133,7 +133,8 @@ impl<'a> Server<'a> {
         };
         self.checking_heads = heads.clone();
 
-        // A run killed before its commit leaves its work in the folder: save it before anything else.
+        // A run killed before its commit leaves its work in the folder: save it before anything else. A
+        // folder with no state yet has never been mapped and has nothing to save.
         if store::state_path(&self.config.output).exists() {
             self.publish("Save docs left by an interrupted run");
         }

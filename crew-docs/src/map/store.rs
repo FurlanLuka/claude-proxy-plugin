@@ -49,15 +49,32 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Keeps the log, the lock and half-written files out of git, whoever commits the map.
+/// What a map's `.gitignore` must hold: the log, the lock and half-written files.
+const IGNORED: [&str; 3] = ["crew-docs.log", ".crew-docs.lock", "*.tmp-*"];
+
+/// Keeps the log, the lock and half-written files out of git, whoever commits the map. Lines someone
+/// added to the map's `.gitignore` stay.
 pub fn write_gitignore(output: &Path) -> Result<()> {
     let path = output.join(".gitignore");
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let missing: Vec<&str> = IGNORED.iter().copied().filter(|entry| !existing.lines().any(|l| l.trim() == *entry)).collect();
 
-    if !path.exists() {
-        write_atomic(&path, b"crew-docs.log\n.crew-docs.lock\n*.tmp-*\n")?;
+    if missing.is_empty() {
+        return Ok(());
     }
 
-    Ok(())
+    let mut text = existing;
+
+    if !text.is_empty() && !text.ends_with('\n') {
+        text.push('\n');
+    }
+
+    for entry in missing {
+        text.push_str(entry);
+        text.push('\n');
+    }
+
+    write_atomic(&path, text.as_bytes())
 }
 
 pub fn save_state(output: &Path, state: &State) -> Result<()> {
@@ -174,5 +191,16 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
 
         assert!(load(dir.path()).unwrap().is_none());
+    }
+
+    #[test]
+    fn the_gitignore_gains_what_it_misses_and_keeps_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join(".gitignore"), "drafts/\ncrew-docs.log").unwrap();
+
+        write_gitignore(dir.path()).unwrap();
+        write_gitignore(dir.path()).unwrap();
+
+        assert_eq!(std::fs::read_to_string(dir.path().join(".gitignore")).unwrap(), "drafts/\ncrew-docs.log\n.crew-docs.lock\n*.tmp-*\n");
     }
 }

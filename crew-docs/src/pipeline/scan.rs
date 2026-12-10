@@ -28,7 +28,6 @@ use crate::pipeline::lock::Lock;
 use crate::pipeline::run::{save, set_phase, Head, Progress, ScanOptions, Snapshot};
 use crate::pipeline::write;
 
-
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ScanSummary {
     pub entries: usize,
@@ -183,8 +182,6 @@ fn check_write_cost(state: &State, config: &Config, options: &ScanOptions) -> Re
 
     gate.check(&what, dollars, state)
 }
-
-
 
 /// The most times attaching and claiming by file feed each other before the map is taken as settled.
 const SETTLE_ROUNDS: usize = 8;
