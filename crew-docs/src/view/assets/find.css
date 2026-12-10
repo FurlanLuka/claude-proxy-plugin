@@ -175,4 +175,11 @@ body[data-reader="product"] .eng { display: none; }
 
 body { margin: 0; }
 [hidden] { display: none !important; }
+/* The Search / Sync switch in the header, as on the sync page. */
+.switch.tabs { border-radius: 14px; }
+.switch.tabs a { min-height: 36px; color: var(--soft); border-radius: 10px; display: inline-flex; align-items: center; padding: 0 16px; font-size: 14px; font-weight: 600; }
+.switch.tabs a:hover { color: var(--text); }
+.switch.tabs [aria-current="page"] { color: var(--text); background: #fff; box-shadow: 0 1px 3px #0000001f; }
+.header { gap: 16px; }
+.header .search-button { margin-left: auto; }
 .page { box-sizing: border-box; }

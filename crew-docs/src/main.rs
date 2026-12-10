@@ -42,10 +42,10 @@ enum Command {
         /// next scan with credentials redraws them.
         #[arg(long)]
         map_only: bool,
-        /// Don't serve the live view while scanning.
+        /// Don't serve the app (sync and search pages) while scanning.
         #[arg(long)]
         no_view: bool,
-        /// Port for the live view (the next free one is used if taken).
+        /// Port for the app (the next free one is used if taken).
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
         /// Map only files matching this glob, in every source (repeatable), e.g. to try one module of
@@ -167,7 +167,7 @@ fn run(cli: Cli) -> Result<bool> {
             let view = if no_view { None } else { Some(View::start(config.output.clone(), port)?) };
 
             if let Some(view) = &view {
-                eprintln!("live view: {}", view.url());
+                eprintln!("follow the sync: {}", view.url());
             }
 
             let progress = |line: &str| eprintln!("{line}");

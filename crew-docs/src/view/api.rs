@@ -14,6 +14,7 @@ use crate::search::index::{split_technical, split_walkthrough, CodeKind, Doc, Do
 use crate::search::query::MAX_QUERY_CHARS;
 use crate::search::rank::{self, CodeTab, Matched};
 use crate::view::cache::IndexCache;
+use crate::view::sync;
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
@@ -62,6 +63,7 @@ pub fn respond(path: &str, query: &str, cache: &IndexCache, output: &Path) -> Op
         ["areas"] => Route::Areas,
         ["areas", id] => Route::Area(id),
         ["meta"] => Route::Meta,
+        ["sync"] => Route::Sync,
         _ => return None,
     };
 
@@ -79,10 +81,18 @@ enum Route<'a> {
     Areas,
     Area(&'a str),
     Meta,
+    Sync,
 }
 
 fn answer(route: Route, query: &str, cache: &IndexCache, output: &Path) -> Result<Value, ApiError> {
     let params = parse_query(query)?;
+
+    // The sync page polls during a run; it needs the state, never the search index.
+    if let Route::Sync = route {
+        let state = cache.state(output)?;
+        return Ok(serde_json::to_value(sync::report(&state, crate::util::now_ms())).unwrap_or(Value::Null));
+    }
+
     let (state, index) = cache.get(output)?;
 
     match route {
@@ -91,6 +101,7 @@ fn answer(route: Route, query: &str, cache: &IndexCache, output: &Path) -> Resul
         Route::Areas => Ok(areas(&state, &index)),
         Route::Area(id) => area(&state, &index, &decode(id)?),
         Route::Meta => Ok(meta(&state, &index)),
+        Route::Sync => unreachable!("answered above"),
     }
 }
 

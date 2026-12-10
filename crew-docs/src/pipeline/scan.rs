@@ -17,7 +17,7 @@ use crate::map::assemble::{self, AssembleInput};
 use crate::map::catchup;
 use crate::map::coverage;
 use crate::map::decisions::{self, CandidateInfo, Plan};
-use crate::map::model::{RunStatus, State, TokenDay};
+use crate::map::model::{RunStatus, State, TokenDay, STEP_BOUNDARIES, STEP_READ};
 use crate::map::second_look;
 use crate::map::store;
 use crate::parse::units::UnitParser;
@@ -26,7 +26,8 @@ use crate::map::evidence::{candidate_info, matches_by_unit};
 use crate::pipeline::boundaries::decide;
 use crate::pipeline::files::FileFilter;
 use crate::pipeline::lock::Lock;
-use crate::pipeline::run::{save, set_phase, Head, Progress, ScanOptions, Snapshot};
+use crate::pipeline::run::{save, set_phase, set_step, Head, Progress, ScanOptions, Snapshot};
+use crate::util::now_ms;
 use crate::pipeline::write;
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -51,7 +52,7 @@ pub fn run(config: &Config, options: &ScanOptions) -> Result<ScanSummary> {
     let map_only = options.llm.is_none();
 
     store::write_gitignore(output)?;
-    state.run = RunStatus { running: true, map_only, phase: "reading code".into(), ..RunStatus::default() };
+    state.run = RunStatus { running: true, map_only, phase: "reading code".into(), started_ms: now_ms(), step: STEP_READ, ..RunStatus::default() };
     save(output, &mut state)?;
 
     let result = run_steps(&mut state, config, options);
@@ -59,11 +60,14 @@ pub fn run(config: &Config, options: &ScanOptions) -> Result<ScanSummary> {
     state.run.running = false;
     state.run.active.clear();
     state.run.queue.clear();
+    state.run.mapping = None;
+    state.run.finished_ms = Some(now_ms());
 
     let outcome = match result {
         Ok(outcome) => outcome,
         Err(error) => {
             state.run.phase = "failed".into();
+            state.run.failed = true;
             state.run.message = format!("{error:#}");
             save(output, &mut state)?;
             return Err(error);
@@ -111,6 +115,7 @@ fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Resul
         match_renames(state, llm, config, &snapshot, &report);
     }
 
+    set_step(state, STEP_BOUNDARIES, None);
     set_phase(output, state, "drawing boundaries")?;
     let settled_before: BTreeSet<String> = state.settled_entries().map(|e| e.slug.clone()).collect();
     map_sources(state, config, &snapshot, options)?;
@@ -165,6 +170,7 @@ fn take_second_look(state: &mut State, config: &Config, options: &ScanOptions, d
         return Ok(false);
     }
 
+    set_step(state, STEP_BOUNDARIES, None);
     set_phase(&config.output, state, "taking a second look at the boundaries")?;
     let report = second_look::look(state, options.checker, Some(drawn), config.workers);
     info!(

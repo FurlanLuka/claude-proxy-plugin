@@ -11,9 +11,9 @@ use crate::agents::llm::{Effort, Llm, LlmError, LlmRequest, Task, Usage};
 use crate::agents::reconcile;
 use crate::config::Config;
 use crate::map::decisions::{self, CandidateInfo};
-use crate::map::model::State;
+use crate::map::model::{Mapping, State, STEP_BOUNDARIES};
 use crate::pipeline::cost;
-use crate::pipeline::run::{set_phase, ScanOptions};
+use crate::pipeline::run::{set_phase, set_step, ScanOptions};
 
 pub fn decide(
     state: &mut State,
@@ -46,6 +46,7 @@ pub fn decide(
             (_, n) => format!("drawing boundaries: {source}, parts {first} to {} of {total}", first + n - 1),
         };
         (options.progress)(&phase);
+        set_step(state, STEP_BOUNDARIES, Some(Mapping { source: source.to_string(), part: first, parts: total }));
         set_phase(&config.output, state, &phase)?;
 
         let existing = lead::existing_entries(state);

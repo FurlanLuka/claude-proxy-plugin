@@ -8,16 +8,16 @@ use anyhow::{bail, Result};
 use tiny_http::{Header, Method, Request, Response, Server};
 use tracing::warn;
 
-use crate::map::store;
 use crate::serve::status::{self, SharedStatus};
 use crate::view::api;
 use crate::view::cache::IndexCache;
 use crate::view::mcp;
 
-const INDEX_HTML: &str = include_str!("assets/index.html");
-const APP_JS: &str = include_str!("assets/app.js");
-const APP_CSS: &str = include_str!("assets/app.css");
-/// The search page. It lives beside the live scan view until that view is redesigned.
+/// The sync page: how a sync is going, and the map's health when idle.
+const SYNC_HTML: &str = include_str!("assets/sync.html");
+const SYNC_JS: &str = include_str!("assets/sync.js");
+const SYNC_CSS: &str = include_str!("assets/sync.css");
+/// The search page; the header switch links the two.
 const FIND_HTML: &str = include_str!("assets/find.html");
 const FIND_JS: &str = include_str!("assets/find.js");
 const FIND_CSS: &str = include_str!("assets/find.css");
@@ -27,9 +27,9 @@ const PORT_TRIES: u16 = 20;
 /// Largest MCP message read. A search or a read is a few hundred bytes.
 const MAX_BODY: u64 = 64 * 1024;
 
-/// The view: a few static files plus the map's `state.json`, read from disk on every request, so the
-/// view shows whatever the pipeline last saved and holds no state of its own. Also the map's MCP
-/// endpoint for agents, and under `serve` the server's status.
+/// The app: the sync page at `/` and the search page at `/find`, the JSON they read (answered from the
+/// map's state.json, reloaded when it changes), the map's MCP endpoint for agents, and under `serve`
+/// the server's status.
 pub struct View {
     server: Arc<Server>,
     addr: SocketAddr,
@@ -178,16 +178,12 @@ fn respond(mut request: Request, site: &Site) {
         }
     } else {
         match path.as_str() {
-            "/" | "/index.html" => (200, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec()),
-            "/app.js" => (200, "text/javascript; charset=utf-8", APP_JS.as_bytes().to_vec()),
-            "/app.css" => (200, "text/css; charset=utf-8", APP_CSS.as_bytes().to_vec()),
+            "/" | "/index.html" => (200, "text/html; charset=utf-8", SYNC_HTML.as_bytes().to_vec()),
+            "/sync.js" => (200, "text/javascript; charset=utf-8", SYNC_JS.as_bytes().to_vec()),
+            "/sync.css" => (200, "text/css; charset=utf-8", SYNC_CSS.as_bytes().to_vec()),
             "/find" | "/find/" => (200, "text/html; charset=utf-8", FIND_HTML.as_bytes().to_vec()),
             "/find.js" => (200, "text/javascript; charset=utf-8", FIND_JS.as_bytes().to_vec()),
             "/find.css" => (200, "text/css; charset=utf-8", FIND_CSS.as_bytes().to_vec()),
-            "/state.json" => match std::fs::read(store::state_path(&site.output)) {
-                Ok(bytes) => (200, "application/json", bytes),
-                Err(_) => (404, "application/json", br#"{"error":"no map yet: run crew-docs scan"}"#.to_vec()),
-            },
             "/server.json" => match &site.status {
                 Some(shared) => (200, "application/json", status::to_json(shared)),
                 None => (404, "application/json", br#"{"error":"not running under crew-docs serve"}"#.to_vec()),
@@ -256,27 +252,28 @@ mod tests {
     }
 
     #[test]
-    fn serves_assets_and_state_to_local_hosts_only() {
+    fn serves_both_pages_to_local_hosts_only() {
         let dir = tempfile::tempdir().unwrap();
         let view = View::start(dir.path().to_path_buf(), 0).unwrap();
         let port = view.port();
         let host = format!("127.0.0.1:{port}");
-
-        assert_eq!(get(port, "/state.json", &host).0, 404);
         std::fs::write(dir.path().join("state.json"), r#"{"version":1}"#).unwrap();
-        assert_eq!(get(port, "/state.json", &host), (200, r#"{"version":1}"#.to_string()));
-        assert_eq!(get(port, "/", &format!("localhost:{port}")).0, 200);
-        assert_eq!(get(port, "/app.js", &host).0, 200);
-        assert_eq!(get(port, "/find", &host).0, 200);
-        assert_eq!(get(port, "/find.js", &host).0, 200);
-        assert_eq!(get(port, "/find.css", &host).0, 200);
-        assert_eq!(get(port, "/../state.json", &host).0, 404);
-        assert_eq!(get(port, "/state.json", "evil.example:80").0, 403);
+
+        let (status, page) = get(port, "/", &format!("localhost:{port}"));
+        assert_eq!(status, 200);
+        assert!(page.contains("/sync.js"), "the sync page is the front page");
+        for asset in ["/sync.js", "/sync.css", "/find", "/find.js", "/find.css"] {
+            assert_eq!(get(port, asset, &host).0, 200, "{asset}");
+        }
+
+        assert_eq!(get(port, "/state.json", &host).0, 404, "the whole state is never sent");
+        assert_eq!(get(port, "/app.js", &host).0, 404, "the old view is gone");
+        assert_eq!(get(port, "/sync", "evil.example:80").0, 403);
     }
 
     #[test]
     fn assets_never_build_html_from_strings() {
-        for asset in [INDEX_HTML, APP_JS, FIND_HTML, FIND_JS] {
+        for asset in [SYNC_HTML, SYNC_JS, FIND_HTML, FIND_JS] {
             assert!(!asset.contains("innerHTML"));
             assert!(!asset.contains("outerHTML"));
             assert!(!asset.contains("insertAdjacentHTML"));
@@ -348,7 +345,7 @@ mod tests {
 
         assert_eq!(post(port, "/mcp", &host, None, &huge).0, 413);
         assert_eq!(get(port, "/mcp", &host).0, 405);
-        assert_eq!(post(port, "/state.json", &host, None, b"{}").0, 405);
+        assert_eq!(post(port, "/sync", &host, None, b"{}").0, 405);
         assert_eq!(post(port, "/mcp", &host, None, br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).0, 202);
     }
 

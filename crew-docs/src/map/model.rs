@@ -246,6 +246,46 @@ pub struct RunStatus {
     pub done: u32,
     pub total: u32,
     pub updated_ms: u64,
+    /// Which of the [`STEPS`] the run is at.
+    #[serde(default)]
+    pub step: u8,
+    /// The source and part whose boundaries are being drawn, while they are.
+    #[serde(default)]
+    pub mapping: Option<Mapping>,
+    #[serde(default)]
+    pub started_ms: u64,
+    #[serde(default)]
+    pub finished_ms: Option<u64>,
+    /// The run ended with an error; `message` says which.
+    #[serde(default)]
+    pub failed: bool,
+    /// What this run's model calls cost. Runs saved before it was kept have none.
+    #[serde(default)]
+    pub spend: Spend,
+}
+
+/// The steps of a run, in order. A run may skip one that has nothing to do.
+pub const STEPS: [&str; 6] = ["Read the code", "Draw boundaries", "Write docs", "Sort into areas", "Write area pages", "Write overview"];
+pub const STEP_READ: u8 = 0;
+pub const STEP_BOUNDARIES: u8 = 1;
+pub const STEP_DOCS: u8 = 2;
+pub const STEP_AREAS: u8 = 3;
+pub const STEP_AREA_PAGES: u8 = 4;
+pub const STEP_OVERVIEW: u8 = 5;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct Mapping {
+    pub source: String,
+    pub part: usize,
+    pub parts: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
+pub struct Spend {
+    pub dollars: f64,
+    pub calls: u64,
+    pub input: u64,
+    pub output: u64,
 }
 
 impl State {
@@ -409,12 +449,19 @@ impl State {
         self.needs_write(slug) && self.entries.get(slug).is_some_and(|e| !e.provisional)
     }
 
+    /// Counts calls toward their day (for the monthly budget) and toward the run in progress.
     pub fn add_calls(&mut self, day: &str, input: u64, output: u64, dollars: f64, calls: u64) {
         let entry = self.tokens.entry(day.to_string()).or_default();
         entry.input += input;
         entry.output += output;
         entry.dollars += dollars;
         entry.calls += calls;
+
+        let run = &mut self.run.spend;
+        run.input += input;
+        run.output += output;
+        run.dollars += dollars;
+        run.calls += calls;
     }
 
     /// Dollars spent in one month, `YYYY-MM`.
@@ -571,6 +618,28 @@ mod tests {
         assert_eq!(state.month_spend("2026-12"), 1.5);
         assert_eq!(state.month_spend("2026-11"), 0.5);
         assert_eq!(state.tokens["2026-12-09"].calls, 3);
+    }
+
+    #[test]
+    fn a_run_counts_its_own_spend() {
+        let mut state = State::new();
+        state.add_calls("2026-12-09", 1_000, 100, 0.5, 1);
+        state.run = RunStatus::default();
+        state.add_calls("2026-12-10", 2_000, 200, 1.0, 2);
+        state.add_calls("2026-12-10", 500, 50, 0.25, 1);
+
+        assert_eq!(state.run.spend, Spend { dollars: 1.25, calls: 3, input: 2_500, output: 250 });
+        assert_eq!(state.month_spend("2026-12"), 1.75, "the days still hold everything");
+    }
+
+    #[test]
+    fn a_run_saved_before_steps_and_spend_loads() {
+        let run: RunStatus = serde_json::from_str(
+            r#"{"running": false, "map_only": false, "phase": "done", "message": "", "active": [], "queue": [], "done": 3, "total": 3, "updated_ms": 5}"#,
+        )
+        .unwrap();
+
+        assert_eq!((run.step, run.started_ms, run.finished_ms, run.spend.calls), (0, 0, None, 0));
     }
 
     #[test]

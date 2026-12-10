@@ -102,6 +102,7 @@ Reported and left for a decision:
 - Decisions and state: `src/map/decisions.rs`, `model.rs`, `assemble.rs`, `render.rs`.
 - Prompts: `src/agents/` (`lead`, `reconcile`, `writer`, `taxonomy`, `area`, `overview`, `rename`).
 - Evals: `src/eval.rs`, cases in `evals/<case>/case.json`.
+- Sync page: `GET /sync` in `src/view/sync.rs`, the page in `src/view/assets/sync.*` at `/`; the run's step, mapping part, times and spend are kept in `RunStatus`. It replaced the old live view and its per-function grid.
 - Search: the engine in `src/search/` (`query.rs`, `index.rs`, `rank.rs`), the JSON API in `src/view/api.rs`. README section "Search API".
 - Server (`crew-docs serve`): `src/serve/` (`run.rs` loop and check, `next.rs` when to run, `publish.rs` commit and push, `status.rs`), MCP in `src/view/mcp.rs`, the budget mode of the spend gate in `pipeline/cost.rs`. README section "Run it as a server".
 - Free inspection without model calls: `crew-docs inspect [--unit <part of id>]` and `crew-docs scan --map-only --no-view`.

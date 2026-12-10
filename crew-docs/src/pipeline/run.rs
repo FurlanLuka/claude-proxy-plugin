@@ -9,7 +9,7 @@ use crate::agents::llm::Llm;
 use crate::graph::entry_points::EntryPoint;
 use crate::graph::links::SignalMatch;
 use crate::graph::reach::{Corpus, Graph};
-use crate::map::model::State;
+use crate::map::model::{Mapping, State};
 use crate::map::store;
 use crate::pipeline::cost::CostGate;
 use crate::util::now_ms;
@@ -50,6 +50,12 @@ pub struct Head {
 pub fn save(output: &Path, state: &mut State) -> Result<()> {
     state.run.updated_ms = now_ms();
     store::save_state(output, state)
+}
+
+/// Moves the run to one of the [`crate::map::model::STEPS`]; drawing boundaries also says which part.
+pub fn set_step(state: &mut State, step: u8, mapping: Option<Mapping>) {
+    state.run.step = step;
+    state.run.mapping = mapping;
 }
 
 pub fn set_phase(output: &Path, state: &mut State, phase: &str) -> Result<()> {

@@ -10,11 +10,11 @@ use crate::agents::{area, overview, taxonomy};
 use crate::agents::writer::{self, UsedSystem, WriterInput, WriterOutput};
 use crate::config::Config;
 use crate::map::catchup::{writer_size, WriterSize};
-use crate::map::model::{DocStatus, EntryKind, State, DOC_FORMAT};
+use crate::map::model::{DocStatus, EntryKind, State, DOC_FORMAT, STEP_AREAS, STEP_AREA_PAGES, STEP_DOCS, STEP_OVERVIEW};
 use crate::map::render::{clean_model_text, render_area, render_entry, render_overview};
 use crate::map::store;
 use crate::pipeline::cost;
-use crate::pipeline::run::{save, Progress, Snapshot};
+use crate::pipeline::run::{save, set_step, Progress, Snapshot};
 use crate::pipeline::workers::{self, Owner};
 use crate::util::today;
 
@@ -87,6 +87,7 @@ pub fn write_docs(
         |slug| state.entries[slug].uses.clone(),
     );
     state.run.phase = "writing docs".into();
+    set_step(state, STEP_DOCS, None);
 
     let mut owner = WriteOwner {
         state,
@@ -125,6 +126,7 @@ pub fn write_docs(
         write_areas(state, config, llm, progress)?;
 
         if call.is_some() {
+            set_step(state, STEP_OVERVIEW, None);
             state.run.phase = "writing overview".into();
             save(output, state)?;
         }
@@ -475,6 +477,7 @@ fn assign_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Pro
         return Ok(());
     }
 
+    set_step(state, STEP_AREAS, None);
     state.run.phase = "sorting entries into product areas".into();
     save(&output, state)?;
     let original = taxonomy::prompt(state);
@@ -569,6 +572,7 @@ fn write_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Prog
 
     // The pages do not depend on each other, so they are asked for side by side and applied in order.
     for batch in jobs.chunks(config.workers.max(1)) {
+        set_step(state, STEP_AREA_PAGES, None);
         state.run.phase = match batch {
             [(_, name, ..)] => format!("writing area: {name}"),
             _ => format!("writing {} area pages", batch.len()),

@@ -48,7 +48,7 @@ pub fn load(output: &Path) -> Result<Option<State>> {
     Ok(Some(state))
 }
 
-/// Write to a temp file in the same folder, then rename: a reader (the live view) never sees half a
+/// Write to a temp file in the same folder, then rename: a reader (the app) never sees half a
 /// file, and a crash leaves the previous version intact.
 pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(parent) = path.parent() {

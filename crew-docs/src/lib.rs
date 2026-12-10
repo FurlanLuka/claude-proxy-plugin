@@ -72,6 +72,7 @@ pub mod view {
     pub mod cache;
     pub mod mcp;
     pub mod server;
+    pub mod sync;
 }
 
 pub mod eval;
