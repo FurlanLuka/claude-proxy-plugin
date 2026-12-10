@@ -80,6 +80,19 @@ Reported and left for a decision:
 - Known gaps: Jev's answers vary a little between runs (60 to 63 moves, 1 to 3 merges on the same map). A moved file's top-level code (imports) stays with the entry it came from. The folder rule alone can follow a folder whose majority is itself misplaced.
 - The scripts and results of the benchmark are outside the repo, in `scan-out/bench/` beside the test clones.
 
+## Features, the level between areas and parts (same day)
+
+- The map is now area → feature → part. A part is what an entry always was: sized so one writer can read its code, so one product feature used to come back as several code-shaped docs. After areas are assigned, one lead call per area groups its parts into the features a product person would list (`agents/features.rs`, `write::group_features`), and each feature gets a page written from its parts' plain text (`write::write_features`). Example with an invented product: the parts "Booking form", "Confirmation emails" and "No-show clean-up" become the feature "Table booking" in the area "Bookings".
+- On disk: `areas/<area>/<feature>.md` beside `areas/<area>.md`. Part docs did not move (`features/`, `systems/`), so stored links still work. In `state.json`: `features` keyed by `<area slug>/<feature slug>`, `Entry.group` carries the feature's name, `Area.grouped_from` and `Feature.written_from` are the hashes that decide when to group or write again. `STATE_VERSION` is still 1.
+- A grouping answer is checked whole: every part once, none invented. One retry, then the area keeps the features it had and is asked again next run. An area never grouped has no features, and every reader falls back to listing its parts.
+- Readers: the search index has feature pages as docs of kind `feature` and entries as `part` or `system` (`search/index.rs`). A feature that matches is never ranked below one of its own parts: it takes its best matching part's score when that is higher and wins the tie (`rank::lifted`, `rank::tie_rank`). The API serves `/features/<area>/<feature>` and lists features in `/areas/:id` (`view/api.rs`). MCP `read_doc` takes `areas/<area>/<feature>.md` and tells agents to read the feature first (`view/mcp.rs`). The find page browses features and shows a part as area / feature / part.
+- The cost gate and the monthly budget price grouping and feature pages before they run, including on a map made before features existed.
+- Not checked against the real model in this session: grouping and feature pages inside a scan. The tests use the scripted model. The find page was not opened in a browser; its script was run against a stand-in for the page with answers from a scripted map.
+
+## Second look scope (fixed with the feature level)
+
+The second look used to run on "the entries this run drew", kept in memory. A run stopped after boundaries and started again drew nothing, so the look was skipped for the whole map. Each entry now carries a `looked` flag (`Entry.looked`, false in older maps). The scope is every settled entry not yet looked at and with no doc (`State::second_look_scope`), and all of them are marked once the look has run, with or without a model. `--map-only` drafts are not settled, so they still get their look later. A merge keeps the surviving entry's flag.
+
 ## Still open
 
 - 22 of 89 docs in run 3 say "Tests: none found": the worker's tests sat outside `include`. Same deferred item as before.
@@ -103,6 +116,7 @@ Reported and left for a decision:
 - Prompts: `src/agents/` (`lead`, `reconcile`, `writer`, `taxonomy`, `area`, `overview`, `rename`).
 - Evals: `src/eval.rs`, cases in `evals/<case>/case.json`.
 - Sync page: `GET /sync` in `src/view/sync.rs`, the page in `src/view/assets/sync.*` at `/`; the run's step, mapping part, times and spend are kept in `RunStatus`. It replaced the old live view and its per-function grid.
-- Search: the engine in `src/search/` (`query.rs`, `index.rs`, `rank.rs`), the JSON API in `src/view/api.rs`. README section "Search API".
+- Search: the engine in `src/search/` (`query.rs`, `index.rs`, `rank.rs`), the JSON API in `src/view/api.rs`, the page in `src/view/assets/find.*`. README section "Search API".
+- Features: grouping and page prompts in `src/agents/features.rs`, the steps in `pipeline/write.rs`, `Feature` and `sync_features` in `map/model.rs`, `render_feature` in `map/render.rs`.
 - Server (`crew-docs serve`): `src/serve/` (`run.rs` loop and check, `next.rs` when to run, `publish.rs` commit and push, `status.rs`), MCP in `src/view/mcp.rs`, the budget mode of the spend gate in `pipeline/cost.rs`. README section "Run it as a server".
 - Free inspection without model calls: `crew-docs inspect [--unit <part of id>]` and `crew-docs scan --map-only --no-view`.

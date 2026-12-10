@@ -1,6 +1,8 @@
 // The crew-docs search page: one search box over the whole map, results as you type, a doc that opens
-// at the passage that matched. All search happens on the server (/search, /docs/:id, /areas, /meta);
-// this file only asks and draws. Every text is set as text, never parsed as HTML.
+// at the passage that matched. An area lists its features; a feature page explains one in plain words
+// and links the technical parts it is made of. All search happens on the server (/search, /docs/:id,
+// /features/:area/:feature, /areas, /meta); this file only asks and draws. Every text is set as text,
+// never parsed as HTML.
 "use strict";
 
 (function () {
@@ -9,9 +11,20 @@
   const link = (route, cls, text) => { const a = el("a", cls, text); a.href = "#" + route; return a; };
   const plural = (n, one, many) => `${n} ${n === 1 ? one : many}`;
   const cut = (name) => name.split(":")[0].trim();
-  const docRoute = (id) => "doc/" + encodeURIComponent(id);
-  const areaRoute = (id) => "area/" + encodeURIComponent(id);
+  // A feature's id is "<area>/<feature>": each segment is encoded on its own.
+  const enc = (id) => id.split("/").map(encodeURIComponent).join("/");
+  const docRoute = (id) => "doc/" + enc(id);
+  const featureRoute = (id) => "feature/" + enc(id);
+  const areaRoute = (id) => "area/" + enc(id);
+  const pageRoute = (r) => (r.kind === "feature" ? featureRoute(r.id) : docRoute(r.id));
+  // The API path behind each page route.
+  const PAGES = { doc: "/docs/", feature: "/features/", area: "/areas/" };
+  const apiPath = (route) => { const at = route.indexOf("/"), base = PAGES[route.slice(0, at)]; return base && at + 1 < route.length ? base + route.slice(at + 1) : null; };
+  const KIND = { feature: "Feature", part: "Part", system: "System" };
+  const chip = (kind) => el("span", "chip" + (kind === "feature" ? "" : " is-" + kind), KIND[kind] || kind);
   const PAGE = 15;
+  // How much of a feature's description a list row shows.
+  const ONE_LINE = 220;
   const QUIET_MS = 60;
   // Answers are kept this long: typing back over a query or reopening a doc needs no round trip.
   const KEEP_MS = 30000;
@@ -152,15 +165,17 @@
       b.onclick = () => { area = area === value ? null : value; shown = PAGE; cursor = 0; refresh(); q.focus(); };
       filters.appendChild(b);
     };
-    const total = counts ? counts.reduce((sum, a) => sum + a.docs, 0) : areas.reduce((sum, a) => sum + a.features + a.systems, 0);
+    // With nothing typed an area shows what browsing it lists: its features, or its parts while it has none.
+    const browsed = (a) => a.features || a.parts + a.systems;
+    const total = counts ? counts.reduce((sum, a) => sum + a.docs, 0) : areas.reduce((sum, a) => sum + browsed(a), 0);
     add("Everything", total, null);
     areas.forEach((a) => {
-      const found = counts ? (counts.find((c) => c.id === a.id) || { docs: 0 }).docs : a.features + a.systems;
+      const found = counts ? (counts.find((c) => c.id === a.id) || { docs: 0 }).docs : browsed(a);
       add(a.name, found, a.id);
     });
   }
 
-  const SECTION = { what: "What it does", how_it_works: "How it works", technical: "Technical details" };
+  const SECTION = { what: "What it does", how_it_works: "How it works", worth_knowing: "Worth knowing", technical: "Technical details" };
   const CODE_LABEL = { route: "Entry point", function: "Function", file: "File", test: "Test" };
   const CODE_SECTION = { route: "entry", function: "tech", file: "files", test: "tests" };
 
@@ -171,8 +186,11 @@
   }
 
   function docRow(r, needles) {
-    const a = link(docRoute(r.id), "result"), where = el("div", "where"), sys = r.kind === "system";
-    where.append(el("span", "chip" + (sys ? " is-system" : ""), sys ? "System" : "Feature"), el("b", null, r.area.name), document.createTextNode("› " + r.group), el("span", null, "· " + r.repos.join(", ")));
+    const route = pageRoute(r), a = link(route, "result"), where = el("div", "where");
+    where.append(chip(r.kind), el("b", null, r.area.name));
+    if (r.kind === "feature") where.appendChild(el("span", null, "· " + plural(r.parts.length, "part", "parts")));
+    else if (r.feature_id) where.appendChild(document.createTextNode("› " + r.group));
+    if (r.repos.length) where.appendChild(el("span", null, "· " + r.repos.join(", ")));
     const title = el("div", "title"); title.appendChild(lit(r.name, needles)); a.append(where, title);
     const p = r.match && r.match.passage, c = r.match && r.match.code, to = { needles };
     if (p) {
@@ -187,10 +205,10 @@
       a.appendChild(f);
       if (!p || p.section === "what") to.code = CODE_SECTION[c.kind];
     }
-    a.onclick = (ev) => { if (ev.metaKey || ev.ctrlKey || ev.shiftKey) return; ev.preventDefault(); go(docRoute(r.id), to); };
-    // Start loading the doc as soon as the pointer or the keyboard reaches it.
-    a.addEventListener("pointerenter", () => prefetch("/docs/" + encodeURIComponent(r.id)), { once: true });
-    a.addEventListener("focus", () => prefetch("/docs/" + encodeURIComponent(r.id)), { once: true });
+    a.onclick = (ev) => { if (ev.metaKey || ev.ctrlKey || ev.shiftKey) return; ev.preventDefault(); go(route, to); };
+    // Start loading the page as soon as the pointer or the keyboard reaches it.
+    a.addEventListener("pointerenter", () => prefetch(apiPath(route)), { once: true });
+    a.addEventListener("focus", () => prefetch(apiPath(route)), { once: true });
     return a;
   }
 
@@ -214,13 +232,15 @@
   function renderBrowse(a) {
     results.textContent = "";
     const head = el("div", "results-head"); head.style.padding = "14px 20px";
-    const count = a.groups.reduce((n, g) => n + g.entries.length, 0);
-    head.append(el("span", null, `${plural(count, "doc", "docs")} in ${a.name}`), link(areaRoute(a.id), null, "About this area"));
+    const systems = a.parts.filter((p) => p.kind === "system").length, parts = a.parts.length - systems;
+    const count = a.features.length ? plural(a.features.length, "feature", "features") : [parts && plural(parts, "part", "parts"), systems && plural(systems, "system", "systems")].filter(Boolean).join(", ");
+    head.append(el("span", null, `${count} in ${a.name}`), link(areaRoute(a.id), null, "About this area"));
     results.appendChild(head);
-    a.groups.forEach((g) => {
-      results.appendChild(el("div", "group-title", g.name));
-      g.entries.forEach((e) => results.appendChild(docRow({ id: e.id, name: e.name, kind: e.kind, area: { id: a.id, name: a.name }, group: g.name, repos: [], match: { passage: { section: "what", snippet: e.description } } }, [])));
-    });
+    const row = (r, text) => results.appendChild(docRow({ ...r, area: { id: a.id, name: a.name }, repos: [], match: { passage: { section: "what", snippet: text } } }, []));
+    a.features.forEach((f) => row({ id: f.id, name: f.name, kind: "feature", parts: f.parts }, excerpt(f.what_it_is, ONE_LINE)));
+    // An area never sorted into features lists its parts; so does one with parts no feature holds yet.
+    if (a.features.length && a.parts.length) results.appendChild(el("div", "list-title", "Not in a feature yet"));
+    a.parts.forEach((p) => row({ id: p.id, name: p.name, kind: p.kind }, p.description));
     mark();
   }
 
@@ -263,7 +283,7 @@
     }
     res.results.forEach((r) => results.appendChild(res.kind === "docs" ? docRow(r, res.terms) : codeRow(r, res.terms)));
     // The first result is the likeliest to be opened.
-    if (res.kind === "docs" && res.results[0]) prefetch("/docs/" + encodeURIComponent(res.results[0].id));
+    if (res.kind === "docs" && res.results[0]) prefetch(apiPath(pageRoute(res.results[0])));
     if (res.total > res.results.length) {
       const more = el("button", "more", `Show ${Math.min(PAGE, res.total - res.results.length)} more of ${res.total}`);
       more.onclick = () => { shown += PAGE; refresh(); };
@@ -311,8 +331,8 @@
     all.forEach((r, i) => r.classList.toggle("is-on", i === cursor && !!q.value.trim()));
     if (scroll && all[cursor]) {
       all[cursor].scrollIntoView({ block: "nearest" });
-      const href = all[cursor].getAttribute("href");
-      if (href && href.startsWith("#doc/")) prefetch("/docs/" + href.slice(5));
+      const path = apiPath((all[cursor].getAttribute("href") || "").slice(1));
+      if (path) prefetch(path);
     }
   }
   function onQuery() {
@@ -333,7 +353,7 @@
   });
   $("clear").onclick = () => { q.value = ""; onQuery(); q.focus(); };
 
-  // ---------- doc and area pages ----------
+  // ---------- area, feature and part pages ----------
 
   function setReader(mode, save) {
     reader = mode; document.body.dataset.reader = mode;
@@ -389,50 +409,116 @@
   }
   const cell = (tr, cls, child) => { const td = el("td", cls); if (typeof child === "string") td.textContent = child; else if (child) td.appendChild(child); tr.appendChild(td); return td; };
 
+  // A list of pages to open: a name, a line about it, and a small note.
+  function pageList(items) {
+    const ul = el("ul", "links");
+    items.forEach((i) => { const li = el("li"); li.append(link(i.route, null, i.name), el("span", null, i.text), el("span", "count", i.note)); ul.appendChild(li); });
+    return ul;
+  }
+  const partItem = (p) => ({ route: docRoute(p.id), name: cut(p.name), text: p.description, note: KIND[p.kind] });
+
   function renderArea(a) {
-    const info = areas.find((x) => x.id === a.id) || { features: 0, systems: 0 };
+    const info = areas.find((x) => x.id === a.id) || { features: 0, parts: 0, systems: 0 };
     const layout = el("div", "layout"), main = el("main", "main"), art = el("article", "card article");
     const head = el("div", "article-head"), crumb = el("div", "small muted");
     crumb.append(document.createTextNode("Area / "), el("b", null, a.name)); head.appendChild(crumb); art.appendChild(head);
     art.appendChild(el("h1", null, a.name));
     const facts = el("div", "facts");
-    facts.append(el("span", "pkg", [info.features && plural(info.features, "feature", "features"), info.systems && plural(info.systems, "system", "systems")].filter(Boolean).join(", ")), el("span", "pkg", plural(a.groups.length, "group", "groups")));
+    facts.append(el("span", "pkg", [info.features && plural(info.features, "feature", "features"), info.parts && plural(info.parts, "part", "parts"), info.systems && plural(info.systems, "system", "systems")].filter(Boolean).join(", ")));
     art.appendChild(facts);
     if (a.summary) art.appendChild(md(a.summary, "is-intro"));
-    a.groups.forEach((g, i) => {
-      const s = el("section"); h2(s, "g" + i, g.name);
-      if (g.description) s.appendChild(md(g.description));
-      const ul = el("ul", "links");
-      g.entries.forEach((e) => { const li = el("li"); li.append(link(docRoute(e.id), null, cut(e.name)), el("span", null, e.description)); ul.appendChild(li); });
-      s.appendChild(ul); art.appendChild(s);
-    });
+    if (a.features.length) {
+      const s = el("section"); h2(s, "features", "Features");
+      s.appendChild(pageList(a.features.map((f) => ({ route: featureRoute(f.id), name: f.name, text: excerpt(f.what_it_is, ONE_LINE), note: plural(f.parts.length, "part", "parts") }))));
+      art.appendChild(s);
+    }
+    if (a.parts.length) {
+      const s = el("section"); h2(s, "parts", a.features.length ? "Not in a feature yet" : "Parts");
+      s.appendChild(pageList(a.parts.map(partItem)));
+      art.appendChild(s);
+    }
     main.appendChild(art); layout.append(main, tocColumn(false)); view.appendChild(layout);
+  }
+
+  // The plain walkthrough, each headed part a place a search result can land on.
+  function walkthrough(art, parts) {
+    if (!parts.length) return;
+    const s = el("section"); h2(s, "how", "How it works");
+    parts.forEach((p) => {
+      if (p.heading != null) { const h = el("h3", "h3", p.heading); h.id = "h-" + p.part; s.appendChild(h); outline.push({ id: h.id, title: p.heading, sub: true }); }
+      if (p.text) s.appendChild(md(p.text));
+    });
+    art.appendChild(s);
+  }
+
+  // Lights up what was searched for on a drawn page and returns where to land, if anywhere.
+  function land(art, head, needles, to) {
+    if (!needles.length) return null;
+    const has = (s) => needles.some((n) => n.length > 1 && s.toLowerCase().includes(n));
+    const walker = document.createTreeWalker(art, NodeFilter.SHOW_TEXT), nodes = [];
+    while (walker.nextNode()) { const n = walker.currentNode; if (n.parentElement.closest(".prose, .table, .h3") && has(n.nodeValue)) nodes.push(n); }
+    nodes.forEach((n) => n.parentNode.replaceChild(lit(n.nodeValue, needles), n));
+    const marks = [...art.querySelectorAll("mark")];
+    if (marks.length) {
+      const pill = el("div", "lit"), off = el("button", null, "Clear");
+      pill.append(el("span", null, `${plural(marks.length, "match", "matches")} for “${lastQuery}”`), off);
+      off.onclick = () => { marks.forEach((m) => m.replaceWith(document.createTextNode(m.textContent))); pill.remove(); };
+      head.appendChild(pill);
+    }
+    const visible = (m) => m && m.offsetParent !== null;
+    const at = (prefix, whole) => (to.part != null && document.getElementById(prefix + to.part)) || document.getElementById(whole);
+    let target = null;
+    if (to.section === "how_it_works") target = at("h-", "how");
+    else if (to.section === "worth_knowing") target = at("w-", "worth");
+    else if (to.section === "technical") target = at("t-", "sec-tech");
+    else if (to.code) { const sec = document.getElementById("sec-" + to.code); target = sec && (sec.querySelector("mark") || sec); }
+    if (!visible(target)) target = to.section || to.code ? marks.find(visible) || null : null;
+    return target;
+  }
+
+  function renderFeature(f, to) {
+    const layout = el("div", "layout"), main = el("main", "main"), art = el("article", "card article");
+    const head = el("div", "article-head"), crumb = el("div", "small muted");
+    crumb.append(link(areaRoute(f.area.id), "crumb", f.area.name), document.createTextNode(" / "), el("b", null, f.name));
+    head.appendChild(crumb); art.appendChild(head);
+    art.appendChild(el("h1", null, f.name));
+    const facts = el("div", "facts");
+    facts.append(chip("feature"), el("span", "pkg", plural(f.parts.length, "part", "parts")));
+    f.repos.forEach((s) => facts.appendChild(el("span", "pkg", s)));
+    art.appendChild(facts);
+    art.appendChild(md(f.what_it_is || "Not written yet.", "is-intro"));
+    walkthrough(art, f.how_it_works_parts);
+    if (f.worth_knowing.length) {
+      const s = el("section"), box = el("div", "prose"), ul = el("ul"); h2(s, "worth", "Worth knowing");
+      f.worth_knowing.forEach((rule, i) => { const li = el("li"); li.id = "w-" + i; inline(li, rule); ul.appendChild(li); });
+      box.appendChild(ul); s.appendChild(box); art.appendChild(s);
+    }
+    const s = el("section"); h2(s, "parts", "Technical parts");
+    s.appendChild(pageList(f.parts.map(partItem)));
+    art.appendChild(s);
+    main.appendChild(art); layout.append(main, tocColumn(false)); view.appendChild(layout);
+    return land(art, head, to && to.needles ? to.needles : [], to);
   }
 
   function renderDoc(d, to) {
     const needles = to && to.needles ? to.needles : [];
     const has = (s) => needles.some((n) => n.length > 1 && s.toLowerCase().includes(n));
-    const layout = el("div", "layout"), main = el("main", "main"), art = el("article", "card article"), sys = d.kind === "system";
+    const layout = el("div", "layout"), main = el("main", "main"), art = el("article", "card article");
     const head = el("div", "article-head"), crumb = el("div", "small muted");
-    crumb.append(link(areaRoute(d.area.id), "crumb", d.area.name), document.createTextNode(" / " + d.group + " / "), el("b", null, cut(d.name)));
+    crumb.append(link(areaRoute(d.area.id), "crumb", d.area.name), document.createTextNode(" / "));
+    if (d.feature_id) crumb.append(link(featureRoute(d.feature_id), "crumb", d.group), document.createTextNode(" / "));
+    crumb.appendChild(el("b", null, cut(d.name)));
     head.appendChild(crumb); art.appendChild(head);
     art.appendChild(el("h1", null, d.name));
     const facts = el("div", "facts");
-    facts.appendChild(el("span", "chip" + (sys ? " is-system" : ""), sys ? "System" : "Feature"));
+    facts.appendChild(chip(d.kind));
     d.repos.forEach((s) => facts.appendChild(el("span", "pkg", s)));
     facts.appendChild(el("span", "pkg eng", d.lines.toLocaleString("en-US") + " lines"));
     if (d.last_changed) facts.appendChild(el("span", "pkg eng", "changed " + d.last_changed));
     art.appendChild(facts);
     art.appendChild(md(d.what_it_does || "Not written yet.", "is-intro"));
 
-    if (d.walkthrough_parts.length) {
-      const s = el("section"); h2(s, "how", "How it works");
-      d.walkthrough_parts.forEach((p) => {
-        if (p.heading != null) { const h = el("h3", "h3", p.heading); h.id = "h-" + p.part; s.appendChild(h); outline.push({ id: h.id, title: p.heading, sub: true }); }
-        if (p.text) s.appendChild(md(p.text));
-      });
-      art.appendChild(s);
-    }
+    walkthrough(art, d.walkthrough_parts);
     if (d.technical_parts.length) {
       const s = el("section", "eng"); s.id = "sec-tech"; h2(s, "tech", "Technical details", true);
       d.technical_parts.forEach((p) => { const part = md(p.text); part.id = "t-" + p.part; s.appendChild(part); });
@@ -444,12 +530,12 @@
       cs.appendChild(el("h3", "h3", title));
       if (!items.length) { const p = el("div", "prose"); p.appendChild(el("p", null, empty)); cs.appendChild(p); return; }
       cs.appendChild(table(["Doc", "Kind", "References", ["Through", "eng"]], items.slice().sort((a, b) => b.count - a.count), (tr, l) => {
-        cell(tr, null, link(docRoute(l.id), null, cut(l.name))); cell(tr, "num", l.kind === "system" ? "System" : "Feature");
+        cell(tr, null, link(docRoute(l.id), null, cut(l.name))); cell(tr, "num", KIND[l.kind]);
         cell(tr, "num", String(l.count)); cell(tr, "fn eng", l.names.join(", "));
       }, 8, (l) => has(l.names.join(" "))));
     };
-    conn("Leans on", d.uses, "It stands on its own: it calls into no other mapped feature or system.");
-    conn("Used by", d.used_by, "No other mapped feature or system calls into it.");
+    conn("Leans on", d.uses, "It stands on its own: it calls into no other mapped part or system.");
+    conn("Used by", d.used_by, "No other mapped part or system calls into it.");
     art.appendChild(cs);
 
     const routes = d.entry_points.flatMap((ep) => (ep.full_paths.length ? ep.full_paths : [ep.label]));
@@ -472,26 +558,7 @@
       art.appendChild(s);
     }
     main.appendChild(art); layout.append(main, tocColumn(true)); view.appendChild(layout);
-    if (!needles.length) return null;
-
-    // Light up what was searched for, then find where to land.
-    const walker = document.createTreeWalker(art, NodeFilter.SHOW_TEXT), nodes = [];
-    while (walker.nextNode()) { const n = walker.currentNode; if (n.parentElement.closest(".prose, .table, .h3") && has(n.nodeValue)) nodes.push(n); }
-    nodes.forEach((n) => n.parentNode.replaceChild(lit(n.nodeValue, needles), n));
-    const marks = [...art.querySelectorAll("mark")];
-    if (marks.length) {
-      const pill = el("div", "lit"), off = el("button", null, "Clear");
-      pill.append(el("span", null, `${plural(marks.length, "match", "matches")} for “${lastQuery}”`), off);
-      off.onclick = () => { marks.forEach((m) => m.replaceWith(document.createTextNode(m.textContent))); pill.remove(); };
-      head.appendChild(pill);
-    }
-    const visible = (m) => m && m.offsetParent !== null;
-    let target = null;
-    if (to.section === "how_it_works") target = (to.part != null && document.getElementById("h-" + to.part)) || document.getElementById("how");
-    else if (to.section === "technical") target = (to.part != null && document.getElementById("t-" + to.part)) || document.getElementById("sec-tech");
-    else if (to.code) { const sec = document.getElementById("sec-" + to.code); target = sec && (sec.querySelector("mark") || sec); }
-    if (!visible(target)) target = to.section || to.code ? marks.find(visible) || null : null;
-    return target;
+    return land(art, head, needles, to);
   }
 
   // ---------- routing ----------
@@ -503,7 +570,7 @@
     if (spy) { spy.disconnect(); spy = null; }
     if (onSearch) searchScroll = scrollY;
     const [kind, ...rest] = route.split("/"), id = rest.join("/");
-    onSearch = !(id && (kind === "doc" || kind === "area"));
+    onSearch = !(id && PAGES[kind]);
     box.hidden = !onSearch; view.hidden = onSearch; back.hidden = onSearch;
 
     if (onSearch) {
@@ -518,10 +585,11 @@
     $("back-text").textContent = lastQuery || areaName || "Search";
     back.classList.toggle("has-query", !!(lastQuery || area));
     try {
-      const data = await get((kind === "doc" ? "/docs/" : "/areas/") + encodeURIComponent(id));
+      const data = await get(apiPath(kind + "/" + enc(id)));
       view.textContent = ""; outline = [];
       setReader(reader, false);
-      const target = kind === "doc" ? renderDoc(data, to || { needles: lastQuery ? lastNeedles : [] }) : (renderArea(data), null);
+      const from = to || { needles: lastQuery ? lastNeedles : [] };
+      const target = kind === "doc" ? renderDoc(data, from) : kind === "feature" ? renderFeature(data, from) : (renderArea(data), null);
       setReader(reader, false);
       scrollTo(0, 0);
       if (target) setTimeout(() => scrollTo(0, Math.max(0, target.getBoundingClientRect().top + scrollY - 96)), 0);
@@ -547,7 +615,7 @@
       const boot = document.getElementById("boot");
       const inlined = boot ? JSON.parse(boot.textContent) : null;
       [meta, areas] = inlined ? [inlined.meta, inlined.areas] : await Promise.all([get("/meta"), get("/areas")]);
-      const mapped = [meta.features && plural(meta.features, "feature", "features"), meta.systems && plural(meta.systems, "system", "systems")].filter(Boolean).join(", ");
+      const mapped = [meta.features && plural(meta.features, "feature", "features"), meta.parts && plural(meta.parts, "part", "parts"), meta.systems && plural(meta.systems, "system", "systems")].filter(Boolean).join(", ");
       $("ask-sub").textContent = `${mapped} mapped across ${plural(meta.repos.length, "repo", "repos")}. Search what they do, how they work, and the routes, functions and files behind them.`;
       $("foot").textContent = "Searching " + meta.repos.join(", ");
     } catch (err) {

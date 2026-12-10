@@ -128,9 +128,12 @@ fn areas_meta_and_errors() {
     let (_, meta) = get(view.port(), "/meta");
 
     assert_eq!(status, 200);
-    assert!(area["groups"][0]["entries"][0]["description"].is_string(), "{area}");
+    assert!(area["groups"].is_null(), "{area}");
+    assert!(area["features"][0]["what_it_is"].as_str().unwrap().contains("MARK[core/"), "{area}");
+    assert!(area["features"][0]["parts"][0]["description"].is_string(), "{area}");
+    assert_eq!(area["parts"], serde_json::json!([]), "every entry of a grouped area is under a feature");
+    assert_eq!((areas[0]["features"].as_u64(), areas[0]["parts"].as_u64(), areas[0]["systems"].as_u64()), (Some(3), Some(3), Some(1)), "{areas}");
     assert_eq!(meta["repos"], serde_json::json!(["api"]));
-    assert!(meta["features"].as_u64().unwrap() >= 1);
     assert!(!meta["examples"].as_array().unwrap().is_empty());
 
     assert_eq!(get(view.port(), "/areas/no-such-area").0, 404);
@@ -227,7 +230,115 @@ fn entries_without_an_area_are_listed_under_other() {
 
     assert!(areas.as_array().unwrap().iter().any(|a| a["id"] == "other"), "{areas}");
     assert_eq!(status, 200);
-    assert!(other["groups"].as_array().unwrap().iter().flat_map(|g| g["entries"].as_array().unwrap()).any(|e| e["id"] == export.as_str()));
+    assert!(other["parts"].as_array().unwrap().iter().any(|e| e["id"] == export.as_str()), "{other}");
+}
+
+#[test]
+fn an_area_with_no_features_lists_its_parts() {
+    let (_fixture, view, reminders, _) = arranged();
+
+    let (status, alpha) = get(view.port(), "/areas/alpha");
+    let (_, areas) = get(view.port(), "/areas");
+    let listed = areas.as_array().unwrap().iter().find(|a| a["id"] == "alpha").unwrap();
+
+    assert_eq!(status, 200, "{alpha}");
+    assert_eq!(alpha["features"], serde_json::json!([]), "Alpha was never grouped");
+    assert_eq!(alpha["parts"].as_array().unwrap().len(), 1, "{alpha}");
+    assert_eq!((&alpha["parts"][0]["id"], &alpha["parts"][0]["kind"]), (&Value::from(reminders.as_str()), &Value::from("part")));
+    assert!(alpha["parts"][0]["description"].is_string());
+    assert_eq!((listed["features"].as_u64(), listed["parts"].as_u64()), (Some(0), Some(1)), "{listed}");
+}
+
+#[test]
+fn meta_counts_features_and_the_parts_under_them() {
+    let (_fixture, view) = mapped();
+
+    let (_, meta) = get(view.port(), "/meta");
+
+    assert_eq!((meta["features"].as_u64(), meta["parts"].as_u64(), meta["systems"].as_u64(), meta["areas"].as_u64()), (Some(3), Some(3), Some(1), Some(1)), "{meta}");
+}
+
+/// The task app with one feature page rewritten by hand, so a test knows a word only that page has.
+fn with_feature_page(id: &str, what: &str, how: &str) -> (Fixture, View) {
+    let fixture = Fixture::task_app();
+    scan(&fixture.config(&["api"], 1), Some(&fake()));
+    let mut state = fixture.state();
+    let feature = state.features.get_mut(id).unwrap();
+    feature.what_it_is = Some(what.into());
+    feature.how_it_works = Some(how.into());
+    store::save_state(&fixture.output(), &state).unwrap();
+    let view = View::start(fixture.output(), 0).unwrap();
+
+    (fixture, view)
+}
+
+#[test]
+fn a_feature_is_found_by_a_word_only_its_page_has() {
+    let (fixture, view) = with_feature_page("core/post", "People add tasks.", "Intro.\n\n### Nudging\n\nA late task lands on the waitlist.");
+    let reminders = fixture.owner("reminders.js#remindTask");
+
+    let (_, search) = get(view.port(), "/search?q=waitlist");
+    let first = &search["results"][0];
+
+    assert_eq!(search["counts"]["docs"], 1, "{search}");
+    assert_eq!((&first["id"], &first["kind"], &first["route"]), (&Value::from("core/post"), &Value::from("feature"), &Value::from("/features/core/post")), "{first}");
+    assert_eq!(first["area"]["id"], "core");
+    assert!(first["parts"].as_array().unwrap().iter().any(|p| p["id"] == reminders.as_str() && p["kind"] == "part"), "{first}");
+    assert_eq!((&first["match"]["passage"]["section"], &first["match"]["passage"]["heading"]), (&Value::from("how_it_works"), &Value::from("Nudging")));
+
+    let (status, page) = get(view.port(), first["route"].as_str().unwrap());
+    let part = page["how_it_works_parts"].as_array().unwrap().iter().find(|p| p["part"] == first["match"]["passage"]["part"]).unwrap();
+    assert_eq!(status, 200, "{page}");
+    assert_eq!(part["heading"], "Nudging", "the result opens the same part of the page");
+}
+
+#[test]
+fn a_feature_comes_before_its_part_when_both_match() {
+    // The part carries the word in its name and its route, the feature only in its walkthrough.
+    let (fixture, view) = with_feature_page("core/post", "People add tasks.", "Someone can remind the owner of a task.");
+    let reminders = fixture.owner("reminders.js#remindTask");
+
+    let (_, search) = get(view.port(), "/search?q=remind");
+    let results = search["results"].as_array().unwrap();
+    let part = results.iter().find(|r| r["id"] == reminders.as_str()).expect("the part matches too");
+
+    assert_eq!((&results[0]["id"], &results[0]["kind"]), (&Value::from("core/post"), &Value::from("feature")), "{search}");
+    assert!(results[0]["score"].as_f64().unwrap() >= part["score"].as_f64().unwrap());
+    assert_eq!((&part["kind"], &part["feature_id"], &part["group"], &part["route"]), (&Value::from("part"), &Value::from("core/post"), &Value::from("POST"), &Value::from(format!("/docs/{reminders}"))), "{part}");
+}
+
+#[test]
+fn a_feature_page_comes_whole_with_its_parts() {
+    let (fixture, view) = mapped();
+    let reminders = fixture.owner("reminders.js#remindTask");
+
+    let (status, page) = get(view.port(), "/features/core/post");
+    let (_, doc) = get(view.port(), &format!("/docs/{reminders}"));
+
+    assert_eq!(status, 200, "{page}");
+    assert_eq!((&page["id"], &page["name"], &page["kind"]), (&Value::from("core/post"), &Value::from("POST"), &Value::from("feature")));
+    assert_eq!(page["area"], serde_json::json!({ "id": "core", "name": "Core" }));
+    assert!(page["what_it_is"].as_str().unwrap().contains("MARK[core/post]"));
+    assert_eq!(page["worth_knowing"], serde_json::json!(["Everyone can use it."]));
+    assert!(page["how_it_works_parts"].is_array() && page["lines"].as_u64().unwrap() > 0 && page["repos"][0] == "api");
+    assert_eq!(page["parts"].as_array().unwrap().len(), 2, "{page}");
+    assert!(page["parts"].as_array().unwrap().iter().any(|p| p["id"] == reminders.as_str() && p["kind"] == "part" && p["description"].is_string()));
+    assert_eq!((&doc["feature_id"], &doc["group"], &doc["kind"]), (&Value::from("core/post"), &Value::from("POST"), &Value::from("part")), "a part names its feature");
+}
+
+#[test]
+fn an_unknown_feature_is_not_found_and_an_id_leaving_the_folder_is_refused() {
+    let (_fixture, view) = mapped();
+
+    assert_eq!(get(view.port(), "/features/core/no-such-feature").0, 404);
+    assert_eq!(get(view.port(), "/features/no-such-area/post").0, 404);
+
+    for bad in ["/features/../state.json", "/features/core/..", "/features/%2e%2e/post", "/features/core/%2e%2e%2fstate", "/features/core/Post", "/features/core/post.md"] {
+        let (status, body) = get(view.port(), bad);
+
+        assert_eq!(status, 400, "{bad}: {body}");
+        assert!(body["error"].is_string());
+    }
 }
 
 #[test]
@@ -272,6 +383,28 @@ fn agents_search_the_same_index_through_mcp() {
     let text = reply["result"]["content"][0]["text"].as_str().unwrap();
 
     assert!(text.starts_with("features/") || text.starts_with("systems/"), "{text}");
+    assert!(text.contains("  part of areas/core/post.md (POST)"), "{text}");
+}
+
+fn read_doc(port: u16, path: &str) -> Value {
+    let body = serde_json::json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "read_doc", "arguments": { "path": path } } });
+
+    post(port, "/mcp", &body.to_string())["result"].clone()
+}
+
+#[test]
+fn agents_read_a_feature_page_and_cannot_read_outside_the_map() {
+    let (_fixture, view) = mapped();
+
+    let page = read_doc(view.port(), "areas/core/post.md");
+    let text = page["content"][0]["text"].as_str().unwrap();
+
+    assert_eq!(page["isError"], false, "{page}");
+    assert!(text.starts_with("# POST") && text.contains("## What it is") && text.contains("## Parts"), "{text}");
+
+    for bad in ["areas/core/../../state.json", "areas/../state.json", "areas/core/../../crew-docs.log"] {
+        assert_eq!(read_doc(view.port(), bad)["isError"], true, "{bad}");
+    }
 }
 
 #[test]

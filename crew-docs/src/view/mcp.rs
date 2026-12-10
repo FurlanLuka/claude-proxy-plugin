@@ -1,5 +1,6 @@
 //! The map as an MCP server for agents: JSON-RPC over plain HTTP POSTs (MCP's Streamable HTTP, answered
-//! with JSON, no event stream, no sessions). Two tools: search the docs, read one.
+//! with JSON, no event stream, no sessions). Two tools: search the docs, read one. Feature pages are the
+//! level to read first; the parts under them carry the code-level detail.
 
 use std::path::Path;
 use std::sync::Arc;
@@ -25,8 +26,10 @@ pub type IndexSource<'a> = &'a dyn Fn() -> std::result::Result<Arc<Index>, Strin
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
 
 const INSTRUCTIONS: &str = "Docs for this product's code: what exists, how it works, and what to reuse. \
-Before planning a change, read overview.md with read_doc, then search_docs for the parts you will touch \
-and read_doc the matches. Each feature or system doc ends with the exact functions and files it covers.";
+Before planning a change, read overview.md with read_doc, then search_docs for what you will touch. \
+Read a feature page (areas/<area>/<feature>.md) first: it says what the feature is and lists its parts. \
+Then read_doc the parts and systems you need for code-level detail: each ends with the exact functions \
+and files it covers.";
 
 const PARSE_ERROR: i64 = -32700;
 const INVALID_REQUEST: i64 = -32600;
@@ -83,7 +86,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "search_docs",
-            "description": "Find the docs about a part of the product: features, shared systems, product areas. Returns the best matches with their path, a short summary and the passage that matched.",
+            "description": "Find the docs about something in the product: features, the technical parts each feature is made of, shared systems, product areas. Returns the best matches with their path, kind, a short summary and the passage that matched. A feature match lists its parts; a part match names its feature. Read the feature page first, then its parts for code-level detail.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -95,10 +98,10 @@ fn tools() -> Value {
         },
         {
             "name": "read_doc",
-            "description": "Read one doc in full: overview.md, or a path search_docs returned, like features/<name>.md.",
+            "description": "Read one doc in full: overview.md, or a path search_docs returned. A feature page (areas/<area>/<feature>.md) explains the feature in plain words and links its parts; a part (features/<name>.md) or system (systems/<name>.md) names the functions and files.",
             "inputSchema": {
                 "type": "object",
-                "properties": { "path": { "type": "string", "description": "overview.md, areas/<name>.md, features/<name>.md or systems/<name>.md" } },
+                "properties": { "path": { "type": "string", "description": "overview.md, areas/<area>.md, areas/<area>/<feature>.md, features/<name>.md or systems/<name>.md" } },
                 "required": ["path"]
             }
         }
@@ -146,7 +149,8 @@ fn text_result(text: &str, is_error: bool) -> Value {
 /// Where a doc's Markdown is, as `read_doc` takes it.
 fn doc_path(kind: DocKind, id: &str) -> String {
     match kind {
-        DocKind::Feature => format!("{}/{id}.md", EntryKind::Feature.folder()),
+        DocKind::Feature => format!("{AREAS_FOLDER}/{id}.md"),
+        DocKind::Part => format!("{}/{id}.md", EntryKind::Feature.folder()),
         DocKind::System => format!("{}/{id}.md", EntryKind::System.folder()),
         DocKind::Area => format!("{AREAS_FOLDER}/{id}.md"),
         DocKind::Overview => OVERVIEW_FILE.to_string(),
@@ -191,22 +195,44 @@ fn search_text(index: &Index, query: &str, limit: usize) -> String {
             out.push_str(&format!("  > {}\n", passage.snippet));
         }
 
+        if let Some(feature) = &doc.feature_id {
+            out.push_str(&format!("  part of {} ({})\n", doc_path(DocKind::Feature, feature), doc.group));
+        }
+
+        if !doc.parts.is_empty() {
+            let parts: Vec<String> = doc.parts.iter().map(|p| doc_path(p.kind, &p.id)).collect();
+            out.push_str(&format!("  parts: {}\n", parts.join(", ")));
+        }
+
         out.push('\n');
     }
 
     out
 }
 
-/// Reads one doc by its path in the map. Only the overview and docs in the map's own folders, by a
-/// clean slug: an agent's path is never joined onto the folder as given.
-pub fn read_doc(output: &Path, path: &str) -> Result<String> {
-    let allowed = path == OVERVIEW_FILE
-        || path.split_once('/').is_some_and(|(folder, file)| {
-            [AREAS_FOLDER, EntryKind::Feature.folder(), EntryKind::System.folder()].contains(&folder) && file.strip_suffix(".md").is_some_and(|slug| !slug.is_empty() && slugify(slug) == slug)
-        });
+/// Whether `path` names a doc of the map: the overview, a page in one of the map's own folders, or a
+/// feature page in its area's folder. Every folder and file name must be a clean slug.
+fn is_doc_path(path: &str) -> bool {
+    if path == OVERVIEW_FILE {
+        return true;
+    }
 
-    if !allowed {
-        bail!("no doc at {path:?}: use overview.md or a path from search_docs, like features/<name>.md");
+    let clean = |slug: &&str| !slug.is_empty() && slugify(slug) == **slug;
+    let Some(stem) = path.strip_suffix(".md") else { return false };
+    let segments: Vec<&str> = stem.split('/').collect();
+
+    match segments.as_slice() {
+        [folder, slug] => [AREAS_FOLDER, EntryKind::Feature.folder(), EntryKind::System.folder()].contains(folder) && clean(slug),
+        [folder, area, feature] => *folder == AREAS_FOLDER && clean(area) && clean(feature),
+        _ => false,
+    }
+}
+
+/// Reads one doc by its path in the map. Only paths [`is_doc_path`] allows: an agent's path is never
+/// joined onto the folder as given.
+pub fn read_doc(output: &Path, path: &str) -> Result<String> {
+    if !is_doc_path(path) {
+        bail!("no doc at {path:?}: use overview.md or a path from search_docs, like areas/<area>/<feature>.md or features/<name>.md");
     }
 
     std::fs::read_to_string(output.join(path)).with_context(|| format!("no doc at {path}"))
@@ -216,13 +242,15 @@ pub fn read_doc(output: &Path, path: &str) -> Result<String> {
 mod tests {
     use super::*;
 
-    use crate::map::model::{DocStatus, Entry, State};
+    use crate::map::model::{feature_id, Area, DocStatus, Entry, Feature, State};
 
     fn map() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
         std::fs::create_dir_all(dir.path().join("features")).unwrap();
         std::fs::write(dir.path().join("features/reminders.md"), "# Due-date reminders\n\n## What it does\n\nEmails a reminder when a task is due.\n").unwrap();
         std::fs::write(dir.path().join("overview.md"), "# Map overview\n\n## Summary\n\nA task tracker.\n").unwrap();
+        std::fs::create_dir_all(dir.path().join("areas/tasks")).unwrap();
+        std::fs::write(dir.path().join("areas/tasks/nudges.md"), "# Nudges\n\n## What it is\n\nPeople are nudged before a task is late.\n").unwrap();
         dir
     }
 
@@ -242,6 +270,16 @@ mod tests {
         state.entries.insert("digest".into(), digest);
         // Waiting to be rewritten: its last prose and its file are still there.
         state.entries.insert("snooze".into(), entry("snooze", "Reminder snoozing", "Snoozes a reminder email.", DocStatus::Pending));
+        // The reminders entry is the one part of the feature "Nudges".
+        let nudges = feature_id("tasks", "Nudges");
+        let reminders = state.entries.get_mut("reminders").unwrap();
+        reminders.area = Some("Tasks".into());
+        reminders.group = Some("Nudges".into());
+        state.areas.insert("tasks".into(), Area { slug: "tasks".into(), name: "Tasks".into(), grouped_from: Some("x".into()), ..Area::default() });
+        state.features.insert(
+            nudges.clone(),
+            Feature { id: nudges, name: "Nudges".into(), area: "tasks".into(), what_it_is: Some("People are nudged before a task is late.".into()), ..Feature::default() },
+        );
         state.overview = Some(crate::map::model::Overview { summary: "A task tracker that emails reminders.".into(), ..Default::default() });
 
         Arc::new(Index::build(&state))
@@ -287,9 +325,57 @@ mod tests {
         let read = call(dir.path(), json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "read_doc", "arguments": { "path": "features/reminders.md" } } }));
         let refused = call(dir.path(), json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "read_doc", "arguments": { "path": "../state.json" } } }));
 
-        assert!(text.contains("features/reminders.md (feature): Due-date reminders"), "{text}");
+        assert!(text.contains("features/reminders.md (part): Due-date reminders"), "{text}");
+        assert!(text.contains("  part of areas/tasks/nudges.md (Nudges)"), "a part names its feature: {text}");
         assert!(read["result"]["content"][0]["text"].as_str().unwrap().starts_with("# Due-date reminders"));
         assert_eq!(refused["result"]["isError"], true);
+    }
+
+    fn tool(dir: &Path, name: &str, arguments: Value) -> Value {
+        call(dir, json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": name, "arguments": arguments } }))["result"].clone()
+    }
+
+    #[test]
+    fn a_feature_page_is_found_and_read_by_its_path() {
+        let dir = map();
+
+        let found = tool(dir.path(), "search_docs", json!({ "query": "nudged" }));
+        let text = found["content"][0]["text"].as_str().unwrap();
+        let read = tool(dir.path(), "read_doc", json!({ "path": "areas/tasks/nudges.md" }));
+
+        assert!(text.starts_with("areas/tasks/nudges.md (feature): Nudges"), "{text}");
+        assert!(text.contains("  parts: features/reminders.md"), "a feature lists the parts to open next: {text}");
+        assert_eq!(read["isError"], false, "{read}");
+        assert!(read["content"][0]["text"].as_str().unwrap().starts_with("# Nudges"));
+    }
+
+    #[test]
+    fn a_feature_path_cannot_leave_the_map() {
+        let dir = map();
+        std::fs::write(dir.path().join("state.json"), "{}").unwrap();
+        std::fs::write(dir.path().join("areas/tasks/Notes.md"), "x").unwrap();
+
+        for bad in ["areas/../state.json", "areas/tasks/../../state.json", "areas/../features/reminders.md", "areas/tasks/../nudges.md", "areas//nudges.md", "areas/tasks/.md", "areas/tasks/Notes.md", "features/tasks/nudges.md", "areas/tasks/nudges/more.md", "areas/tasks/nudges"] {
+            let refused = tool(dir.path(), "read_doc", json!({ "path": bad }));
+
+            assert!(!is_doc_path(bad), "{bad}");
+            assert_eq!(refused["isError"], true, "{bad}");
+            assert!(refused["content"][0]["text"].as_str().unwrap().contains("use overview.md"), "{bad}: refused before any file is opened");
+        }
+    }
+
+    #[test]
+    fn the_tools_say_to_read_features_before_parts() {
+        let dir = map();
+        let listed = call(dir.path(), json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/list" }));
+        let started = call(dir.path(), json!({ "jsonrpc": "2.0", "id": 2, "method": "initialize", "params": {} }));
+
+        for text in [listed["result"]["tools"][0]["description"].as_str().unwrap(), listed["result"]["tools"][1]["description"].as_str().unwrap(), started["result"]["instructions"].as_str().unwrap()] {
+            assert!(text.contains("feature") && text.contains("part"), "{text}");
+            assert!(!text.contains("group"), "{text}");
+        }
+
+        assert!(listed["result"]["tools"][1]["inputSchema"]["properties"]["path"]["description"].as_str().unwrap().contains("areas/<area>/<feature>.md"));
     }
 
     #[test]

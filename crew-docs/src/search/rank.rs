@@ -1,8 +1,11 @@
 //! Scoring docs and code lines against a query's terms. A doc scores each term by the best place it
 //! appears (name above description above routes above functions above the walkthrough above files above
-//! technical text), and every term must match unless nothing matches them all.
+//! technical text), and every term must match unless nothing matches them all. A feature that matches
+//! is never listed below one of its own parts.
 
-use crate::search::index::{CodeKind, CodeLine, Doc, Index, Passage};
+use std::collections::HashMap;
+
+use crate::search::index::{CodeKind, CodeLine, Doc, DocKind, Index, Passage};
 use crate::search::query::{self, Correction, Term};
 
 const NAME_WEIGHT: f64 = 12.0;
@@ -132,8 +135,46 @@ fn score_docs(index: &Index, terms: &[Term], keep: &impl Fn(&Doc) -> bool, any: 
         hits.push(DocHit { doc: i, score, passage: best_passage(doc, terms), code: best_code(index, doc, terms) });
     }
 
-    hits.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| index.docs[a.doc].name.cmp(&index.docs[b.doc].name)));
+    lift_features(index, &mut hits);
+    hits.sort_by(|a, b| {
+        let (a_doc, b_doc) = (&index.docs[a.doc], &index.docs[b.doc]);
+        b.score.total_cmp(&a.score).then_with(|| tie_rank(a_doc.kind).cmp(&tie_rank(b_doc.kind))).then_with(|| a_doc.name.cmp(&b_doc.name))
+    });
     hits
+}
+
+/// Raises each matching feature to the best score among its matching parts.
+fn lift_features(index: &Index, hits: &mut [DocHit]) {
+    let mut best_part: HashMap<&str, f64> = HashMap::new();
+
+    for hit in hits.iter() {
+        if let Some(feature) = index.docs[hit.doc].feature_id.as_deref() {
+            let best = best_part.entry(feature).or_insert(hit.score);
+            *best = best.max(hit.score);
+        }
+    }
+
+    for hit in hits.iter_mut() {
+        let doc = &index.docs[hit.doc];
+
+        if doc.kind == DocKind::Feature {
+            hit.score = lifted(hit.score, best_part.get(doc.id.as_str()).copied());
+        }
+    }
+}
+
+/// A feature's score once its best matching part is known: its own, or the part's when that is higher.
+/// With [`tie_rank`] this lists the feature first: the page to read before the code-level one.
+fn lifted(own: f64, best_part: Option<f64>) -> f64 {
+    best_part.map_or(own, |part| own.max(part))
+}
+
+/// On equal scores a feature comes before anything else.
+fn tie_rank(kind: DocKind) -> u8 {
+    match kind {
+        DocKind::Feature => 0,
+        _ => 1,
+    }
 }
 
 /// The best place one term appears in a doc, plus a little for how often it is mentioned.
@@ -344,7 +385,7 @@ pub fn search_code(index: &Index, terms: &[Term], tab: CodeTab, keep: impl Fn(&D
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::model::{Area, DocStatus, Entry, EntryKind, State, UnitRecord};
+    use crate::map::model::{feature_id, Area, DocStatus, Entry, EntryKind, Feature, State, UnitRecord};
     use std::collections::BTreeMap;
 
     struct Spec<'a> {
@@ -404,7 +445,108 @@ mod tests {
 
     fn ids(index: &Index, query: &str) -> Vec<String> {
         let (terms, _) = prepare(index, query, true);
-        search_docs(index, &terms, |d| matches!(d.kind, crate::search::index::DocKind::Feature)).0.iter().map(|h| index.docs[h.doc].id.clone()).collect()
+        search_docs(index, &terms, |d| d.kind == DocKind::Part).0.iter().map(|h| index.docs[h.doc].id.clone()).collect()
+    }
+
+    /// The area grouped, with the feature "Everyday" every spec entry is a part of.
+    fn with_feature(mut state: State, what: &str, how: &str, rules: &[&str]) -> State {
+        let id = feature_id("tasks", "Everyday");
+        state.areas.get_mut("tasks").unwrap().grouped_from = Some("x".into());
+        state.features.insert(
+            id.clone(),
+            Feature {
+                id,
+                name: "Everyday".into(),
+                area: "tasks".into(),
+                what_it_is: Some(what.into()),
+                how_it_works: Some(how.into()),
+                worth_knowing: rules.iter().map(|r| r.to_string()).collect(),
+                doc: DocStatus::Written,
+                ..Feature::default()
+            },
+        );
+        state
+    }
+
+    fn listed(index: &Index, query: &str) -> Vec<(String, &'static str)> {
+        let (terms, _) = prepare(index, query, true);
+        search_docs(index, &terms, |d| d.kind.is_listed()).0.iter().map(|h| (index.docs[h.doc].id.clone(), index.docs[h.doc].kind.as_str())).collect()
+    }
+
+    #[test]
+    fn a_feature_is_found_by_a_word_only_its_page_has() {
+        let state = with_feature(
+            state(&[Spec { slug: "booking", name: "Table booking", what: "Books a table.", ..BLANK }]),
+            "Guests reserve a table.",
+            "### Joining\n\nA full evening offers the waitlist.",
+            &["A cancellation frees the table at once."],
+        );
+        let index = Index::build(&state);
+
+        assert_eq!(listed(&index, "waitlist"), vec![("tasks/everyday".to_string(), "feature")]);
+        assert_eq!(listed(&index, "cancellation"), vec![("tasks/everyday".to_string(), "feature")]);
+
+        let (terms, _) = prepare(&index, "cancellation", true);
+        let hit = &search_docs(&index, &terms, |d| d.kind.is_listed()).0[0];
+        let passage = &index.docs[hit.doc].passages[hit.passage.as_ref().unwrap().passage];
+        assert_eq!((passage.section.as_str(), passage.part), ("worth_knowing", Some(0)));
+    }
+
+    #[test]
+    fn a_feature_comes_before_its_part_when_both_match() {
+        // The part has the word in its name, the strongest place; the feature only in its walkthrough.
+        let state = with_feature(
+            state(&[
+                Spec { slug: "booking", name: "Waitlist", what: "The waitlist for a full evening.", ..BLANK },
+                Spec { slug: "tables", name: "Tables", what: "Lists the tables.", ..BLANK },
+            ]),
+            "Guests reserve a table.",
+            "A full evening offers the waitlist.",
+            &[],
+        );
+        let index = Index::build(&state);
+
+        let order = listed(&index, "waitlist");
+
+        assert_eq!(order, vec![("tasks/everyday".to_string(), "feature"), ("booking".to_string(), "part")]);
+    }
+
+    #[test]
+    fn a_feature_takes_its_best_parts_score_and_wins_the_tie() {
+        assert_eq!(lifted(4.0, Some(19.0)), 19.0);
+        assert_eq!(lifted(25.0, Some(19.0)), 25.0, "a feature that already ranks higher keeps its score");
+        assert_eq!(lifted(4.0, None), 4.0, "no part matched: nothing to rise to");
+        assert!(tie_rank(DocKind::Feature) < tie_rank(DocKind::Part));
+        assert!(tie_rank(DocKind::Feature) < tie_rank(DocKind::System));
+    }
+
+    #[test]
+    fn a_feature_without_prose_or_settled_parts_is_not_a_doc() {
+        let mut unwritten = with_feature(state(&[Spec { slug: "booking", name: "Table booking", ..BLANK }]), "", "", &[]);
+        unwritten.features.get_mut("tasks/everyday").unwrap().what_it_is = None;
+        let mut drafts = with_feature(state(&[Spec { slug: "booking", name: "Table booking", ..BLANK }]), "Guests reserve a table.", "", &[]);
+        drafts.entries.get_mut("booking").unwrap().provisional = true;
+
+        assert!(listed(&Index::build(&unwritten), "everyday").iter().all(|(_, kind)| *kind == "part"));
+        assert!(listed(&Index::build(&drafts), "everyday").is_empty());
+    }
+
+    #[test]
+    fn docs_know_their_feature_and_features_their_parts() {
+        let state = with_feature(
+            state(&[Spec { slug: "booking", name: "Table booking", ..BLANK }, Spec { slug: "loose", name: "Loose", area: "Elsewhere", ..BLANK }]),
+            "Guests reserve a table.",
+            "",
+            &[],
+        );
+        let index = Index::build(&state);
+        let feature = index.docs.iter().find(|d| d.kind == DocKind::Feature).unwrap();
+
+        assert_eq!(index.doc("booking").unwrap().feature_id.as_deref(), Some("tasks/everyday"));
+        assert_eq!(index.doc("booking").unwrap().group, "Everyday");
+        assert_eq!(index.doc("loose").unwrap().feature_id, None, "an area never grouped has no features");
+        assert_eq!(feature.parts.iter().map(|p| (p.id.as_str(), p.name.as_str(), p.kind)).collect::<Vec<_>>(), vec![("booking", "Table booking", DocKind::Part)]);
+        assert_eq!((feature.area_id.as_str(), feature.repos.as_slice()), ("tasks", &["api".to_string()][..]));
     }
 
     #[test]

@@ -1,10 +1,11 @@
 //! What search looks through, built once from the map's state: each doc as a name, the places it sits
-//! (area, group, repos) and passages of prose that know their section and heading; and every route,
-//! function, file and test as a line of code with the docs it belongs to.
+//! (area, feature, repos) and passages of prose that know their section and heading; and every route,
+//! function, file and test as a line of code with the docs it belongs to. A feature page is a doc of
+//! its own, above the parts (entries) it is made of.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::map::model::{Entry, EntryKind, State};
+use crate::map::model::{Entry, EntryKind, Feature, State};
 use crate::search::query::words;
 use crate::util::slugify;
 
@@ -20,7 +21,10 @@ pub(crate) const TECHNICAL_WEIGHT: f64 = 3.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocKind {
+    /// A feature page: what a product person would name, written from its parts.
     Feature,
+    /// An entry of kind feature: the code-level doc under a feature.
+    Part,
     System,
     Area,
     Overview,
@@ -29,21 +33,27 @@ pub enum DocKind {
 impl From<EntryKind> for DocKind {
     fn from(kind: EntryKind) -> Self {
         match kind {
-            EntryKind::Feature => Self::Feature,
+            EntryKind::Feature => Self::Part,
             EntryKind::System => Self::System,
         }
     }
 }
 
 impl DocKind {
-    /// A feature or system: what the search page lists as a doc.
+    /// A part or system: one entry of the map, with code of its own.
     pub fn is_entry(self) -> bool {
-        matches!(self, Self::Feature | Self::System)
+        matches!(self, Self::Part | Self::System)
+    }
+
+    /// What the search page lists as a doc: features and the entries under them.
+    pub fn is_listed(self) -> bool {
+        matches!(self, Self::Feature | Self::Part | Self::System)
     }
 
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Feature => "feature",
+            Self::Part => "part",
             Self::System => "system",
             Self::Area => "area",
             Self::Overview => "overview",
@@ -57,6 +67,8 @@ pub enum Section {
     What,
     /// The plain walkthrough, or an area's group descriptions, or how the overview's parts connect.
     HowItWorks,
+    /// A feature page's rules, one passage per bullet.
+    WorthKnowing,
     Technical,
 }
 
@@ -65,6 +77,7 @@ impl Section {
         match self {
             Self::What => "what",
             Self::HowItWorks => "how_it_works",
+            Self::WorthKnowing => "worth_knowing",
             Self::Technical => "technical",
         }
     }
@@ -118,14 +131,28 @@ pub struct CodeLine {
     pub docs: Vec<usize>,
 }
 
+/// One part of a feature, as the feature's doc names it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PartLink {
+    pub id: String,
+    pub name: String,
+    pub kind: DocKind,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Doc {
+    /// An entry's slug, an area's slug, or a feature's `<area slug>/<feature slug>`.
     pub id: String,
     pub name: String,
     pub kind: DocKind,
     pub area_id: String,
     pub area_name: String,
+    /// An entry's feature name, or "Other" when it has none. Empty for other kinds.
     pub group: String,
+    /// The id of the feature an entry is a part of, when its area has been grouped.
+    pub feature_id: Option<String>,
+    /// A feature's parts, in name order. Empty for other kinds.
+    pub parts: Vec<PartLink>,
     pub repos: Vec<String>,
     /// It has prose to read: an entry with its description, an area with its summary, the overview with
     /// its summary. A doc waiting to be rewritten keeps its last prose and still counts.
@@ -133,7 +160,7 @@ pub struct Doc {
     /// How many entries it uses or is used by, a hint of how central it is.
     pub connections: usize,
     pub name_low: String,
-    /// Area, group, repos and kind, lowercase: matched weakly.
+    /// Area, feature, repos and kind, lowercase: matched weakly.
     pub place_low: String,
     pub passages: Vec<Passage>,
     /// Indexes into [`Index::code`] of the lines that belong to this doc.
@@ -167,6 +194,7 @@ impl Index {
         }
 
         index.add_code(state, &entries, &doc_of);
+        index.add_feature_docs(state);
         index.add_area_docs(state);
 
         if let Some(overview) = &state.overview {
@@ -180,6 +208,8 @@ impl Index {
                 area_id: String::new(),
                 area_name: String::new(),
                 group: String::new(),
+                feature_id: None,
+                parts: Vec::new(),
                 repos: state.sources.iter().map(|s| s.name.clone()).collect(),
                 written: !overview.summary.is_empty(),
                 connections: 0,
@@ -204,6 +234,28 @@ impl Index {
 
     pub fn doc(&self, id: &str) -> Option<&Doc> {
         self.docs.iter().find(|d| d.id == id && d.kind.is_entry())
+    }
+
+    /// The entries that are parts of one feature, in name order.
+    pub fn parts_of<'a>(&'a self, feature_id: &'a str) -> impl Iterator<Item = &'a Doc> + 'a {
+        self.docs.iter().filter(move |d| d.kind.is_entry() && d.feature_id.as_deref() == Some(feature_id))
+    }
+
+    /// Every feature page with prose and at least one settled part. Its parts are already docs, so
+    /// this runs after the entries are in.
+    fn add_feature_docs(&mut self, state: &State) {
+        for feature in state.features.values() {
+            let mut parts: Vec<PartLink> = self.parts_of(&feature.id).map(|d| PartLink { id: d.id.clone(), name: d.name.clone(), kind: d.kind }).collect();
+            parts.sort_by(|a, b| a.name.cmp(&b.name));
+
+            if parts.is_empty() || !has_prose(feature) {
+                continue;
+            }
+
+            let repos: BTreeSet<String> = self.parts_of(&feature.id).flat_map(|d| d.repos.iter().cloned()).collect();
+            let doc = feature_doc(state, feature, parts, repos.into_iter().collect());
+            self.docs.push(doc);
+        }
     }
 
     fn add_code(&mut self, state: &State, entries: &[&Entry], doc_of: &HashMap<&str, usize>) {
@@ -279,6 +331,8 @@ impl Index {
                 area_id: area.slug.clone(),
                 area_name: area.name.clone(),
                 group: String::new(),
+                feature_id: None,
+                parts: Vec::new(),
                 repos: Vec::new(),
                 written: area.summary.is_some(),
                 connections: 0,
@@ -317,10 +371,49 @@ fn entry_doc(state: &State, entry: &Entry) -> Doc {
         area_id,
         area_name,
         group,
+        feature_id: state.feature_of(entry).map(|f| f.id.clone()),
+        parts: Vec::new(),
         repos: entry.sources.clone(),
         written: entry.what_it_does.as_deref().is_some_and(|w| !w.trim().is_empty()),
         connections: entry.uses.len() + entry.used_by.len(),
         name_low: entry.name.to_lowercase(),
+        passages,
+        code: Vec::new(),
+    }
+}
+
+fn has_prose(feature: &Feature) -> bool {
+    feature.what_it_is.as_deref().is_some_and(|w| !w.trim().is_empty())
+}
+
+fn feature_doc(state: &State, feature: &Feature, parts: Vec<PartLink>, repos: Vec<String>) -> Doc {
+    let kind = DocKind::Feature;
+    let area_name = state.areas.get(&feature.area).map_or(feature.area.clone(), |a| a.name.clone());
+    let mut passages = Vec::new();
+    push_passage(&mut passages, Section::What, None, None, feature.what_it_is.as_deref().unwrap_or(""), WHAT_WEIGHT);
+
+    for part in split_walkthrough(feature.how_it_works.as_deref().unwrap_or("")) {
+        push_passage(&mut passages, Section::HowItWorks, part.heading, part.part, &part.text, HOW_WEIGHT);
+    }
+
+    for (i, rule) in feature.worth_knowing.iter().enumerate() {
+        push_passage(&mut passages, Section::WorthKnowing, None, Some(i), rule, HOW_WEIGHT);
+    }
+
+    Doc {
+        id: feature.id.clone(),
+        name: feature.name.clone(),
+        kind,
+        place_low: format!("{area_name} {} {}", repos.join(" "), kind.as_str()).to_lowercase(),
+        area_id: feature.area.clone(),
+        area_name,
+        group: String::new(),
+        feature_id: None,
+        connections: 0,
+        written: true,
+        name_low: feature.name.to_lowercase(),
+        parts,
+        repos,
         passages,
         code: Vec::new(),
     }

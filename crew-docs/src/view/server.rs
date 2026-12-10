@@ -303,6 +303,16 @@ mod tests {
     }
 
     #[test]
+    fn the_find_page_says_feature_and_part_never_group() {
+        for asset in [FIND_HTML, FIND_JS, FIND_CSS] {
+            // `.group` alone is the API field that carries a part's feature name.
+            assert!(!asset.to_lowercase().replace(".group", "").contains("group"));
+        }
+
+        assert!(FIND_JS.contains("\"Feature\"") && FIND_JS.contains("\"Part\""));
+    }
+
+    #[test]
     fn assets_never_build_html_from_strings() {
         for asset in [SYNC_HTML, SYNC_JS, FIND_HTML, FIND_JS] {
             assert!(!asset.contains("innerHTML"));

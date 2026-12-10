@@ -18,7 +18,7 @@
   const STEPS = [
     ["Read the code", "Every file parsed into functions"],
     ["Draw boundaries", "Features and systems decided, repo by repo"],
-    ["Write docs", "One doc per feature and system"],
+    ["Write docs", "One technical doc per part of the code"],
     ["Sort into areas and features", "Docs grouped by product area, then into the features of each"],
     ["Write feature and area pages", "A page for each feature and each area"],
     ["Write overview", "The front page of the map"],
@@ -44,7 +44,7 @@
   function headline() {
     const run = sync.run, written = by("written").length, failed = by("failed").length;
     if (sync.status === "paused") return ["Paused for the monthly budget", "The next step would cost more than this month has left. Docs that were not written stay queued, and the sync goes on when the month turns or the limit is raised."];
-    if (sync.status === "up_to_date" && run.map_only) return ["Boundaries drawn, no docs written", `This sync only mapped the code into ${plural(sync.docs.length, "feature or system", "features and systems")}, without writing docs. A sync with an API key writes them.`];
+    if (sync.status === "up_to_date" && run.map_only) return ["Boundaries drawn, no docs written", `This sync only mapped the code into ${plural(sync.docs.length, "part", "parts")}, without writing docs. A sync with an API key writes them.`];
     if (sync.status === "failed") {
       const why = run.message ? run.message.charAt(0).toUpperCase() + run.message.slice(1).replace(/\.?$/, ".") : "It ended with an error.";
       return ["The sync stopped", `${why} Docs that were not written stay queued, and the next sync picks up where this one stopped.`];

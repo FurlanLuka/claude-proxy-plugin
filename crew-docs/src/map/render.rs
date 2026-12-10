@@ -72,7 +72,7 @@ pub fn render_entry(state: &State, entry: &Entry) -> String {
         ),
     };
     let kind_label = match kind {
-        EntryKind::Feature => "Feature",
+        EntryKind::Feature => "Part",
         EntryKind::System => "System",
     };
 
@@ -681,7 +681,7 @@ mod tests {
         let part = render_entry(&state, &state.entries["reminders"]);
         let page = render_feature(&state, "tasks/reminders");
 
-        assert!(part.contains("Feature · area: [Tasks](../areas/tasks.md) · part of [Reminders](../areas/tasks/reminders.md) · sources: api"), "{part}");
+        assert!(part.contains("Part · area: [Tasks](../areas/tasks.md) · part of [Reminders](../areas/tasks/reminders.md) · sources: api"), "{part}");
         assert!(!render_entry(&state, &state.entries["export"]).contains("part of"));
 
         assert!(page.starts_with("# Reminders\n"), "{page}");
