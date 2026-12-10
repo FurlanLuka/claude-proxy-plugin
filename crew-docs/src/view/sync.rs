@@ -7,15 +7,16 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use serde::Serialize;
 
 use crate::graph::candidates::LeftoverKind;
-use crate::map::model::{DocStatus, EntryKind, Spend, State, STEP_BOUNDARIES, STEP_READ};
+use crate::map::model::{DocStatus, EntryKind, RunSource, Spend, State, STEP_BOUNDARIES, STEP_READ};
 
-/// A run that has not saved for this long is taken as stopped: the process ended without saying so.
+/// When it cannot be told whether a scan holds the map's lock, a run that has not saved for this long
+/// is taken as stopped: the process ended without saying so.
 pub const STOPPED_AFTER_MS: u64 = 10 * 60 * 1000;
 
 #[derive(Debug, Serialize, PartialEq)]
 pub struct Sync {
     pub now: u64,
-    /// syncing, up_to_date, failed or stopped.
+    /// syncing, up_to_date, failed, paused (the monthly budget stopped it) or stopped.
     pub status: &'static str,
     pub run: Run,
     pub repos: Vec<Repo>,
@@ -33,7 +34,10 @@ pub struct Sync {
 pub struct Run {
     pub running: bool,
     pub failed: bool,
+    pub paused: bool,
     pub stopped: bool,
+    /// Boundaries only, no docs written (`scan --map-only`).
+    pub map_only: bool,
     pub step: u8,
     pub phase: String,
     pub message: String,
@@ -72,12 +76,15 @@ pub struct Doc {
 
 #[derive(Debug, Serialize, PartialEq, Default)]
 pub struct Unclaimed {
+    /// Symbols; the four kinds below add up to it.
     pub count: u64,
     pub dead: u64,
     pub missed_entry: u64,
     pub file_level: u64,
     /// Not sorted into a kind yet (a run still deciding).
     pub other: u64,
+    /// Files whose language the map cannot read inside, holding the `file_level` symbols.
+    pub files: u64,
 }
 
 #[derive(Debug, Serialize, PartialEq)]
@@ -87,14 +94,22 @@ pub struct Coverage {
     pub claimed_lines: u64,
 }
 
-pub fn report(state: &State, now: u64) -> Sync {
+/// `lock_held` says whether a scan holds the map's lock now, when that can be told: a run marked
+/// running with no scan holding the lock has died, however recently it saved.
+pub fn report(state: &State, now: u64, lock_held: Option<bool>) -> Sync {
     let run = &state.run;
-    let stopped = run.running && now.saturating_sub(run.updated_ms) > STOPPED_AFTER_MS;
+    let stopped = run.running
+        && match lock_held {
+            Some(held) => !held,
+            None => now.saturating_sub(run.updated_ms) > STOPPED_AFTER_MS,
+        };
     let running = run.running && !stopped;
-    let status = match (running, stopped, run.failed || run.phase == "failed") {
-        (true, _, _) => "syncing",
-        (_, true, _) => "stopped",
-        (_, _, true) => "failed",
+    let failed = run.failed || run.phase == "failed";
+    let status = match (running, stopped, failed, run.paused) {
+        (true, ..) => "syncing",
+        (_, true, ..) => "stopped",
+        (_, _, true, true) => "paused",
+        (_, _, true, false) => "failed",
         _ => "up_to_date",
     };
 
@@ -103,8 +118,10 @@ pub fn report(state: &State, now: u64) -> Sync {
         status,
         run: Run {
             running,
-            failed: run.failed || run.phase == "failed",
+            failed,
+            paused: run.paused,
             stopped,
+            map_only: run.map_only,
             step: run.step,
             phase: run.phase.clone(),
             message: run.message.clone(),
@@ -126,18 +143,22 @@ pub fn report(state: &State, now: u64) -> Sync {
 }
 
 /// While boundaries are drawn, repos before the one being mapped are done and those after wait, in
-/// the order sources are placed.
+/// the order sources are placed. A running sync lists every repo it covers, mapped yet or not.
 fn repos(state: &State, running: bool) -> Vec<Repo> {
     let run = &state.run;
+    let listed: Vec<RunSource> = match (running, run.sources.is_empty()) {
+        (true, false) => run.sources.clone(),
+        _ => state.sources.iter().map(|s| RunSource { name: s.name.clone(), branch: s.branch.clone() }).collect(),
+    };
     let mapping = run.mapping.as_ref().filter(|_| running && run.step == STEP_BOUNDARIES);
-    let at = mapping.and_then(|m| state.sources.iter().position(|s| s.name == m.source));
+    let at = mapping.and_then(|m| listed.iter().position(|s| s.name == m.source));
     let reading = running && run.step == STEP_READ;
 
-    state
-        .sources
+    listed
         .iter()
         .enumerate()
         .map(|(i, source)| {
+            let saved = state.sources.iter().find(|s| s.name == source.name);
             let coverage = state.coverage.per_source.get(&source.name);
             let status = match at {
                 _ if reading => "waiting",
@@ -150,7 +171,7 @@ fn repos(state: &State, running: bool) -> Vec<Repo> {
             Repo {
                 name: source.name.clone(),
                 branch: source.branch.clone(),
-                commit: source.last_commit.as_ref().map(|c| c[..c.len().min(12)].to_string()),
+                commit: saved.and_then(|s| s.last_commit.as_ref()).map(|c| c[..c.len().min(12)].to_string()),
                 total_lines: coverage.map_or(0, |c| c.total_lines),
                 claimed_lines: coverage.map_or(0, |c| c.claimed_lines),
                 status,
@@ -220,20 +241,21 @@ fn unclaimed(state: &State) -> Unclaimed {
             Some(LeftoverKind::Dead) => counts.dead += 1,
             Some(LeftoverKind::MissedEntry) => counts.missed_entry += 1,
             Some(LeftoverKind::FileLevel) => {
+                counts.file_level += 1;
                 files.insert(format!("{}:{}", unit.source, unit.path), ());
             }
             None => counts.other += 1,
         }
     }
 
-    counts.file_level = files.len() as u64;
+    counts.files = files.len() as u64;
     counts
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::map::model::{Entry, Mapping, SourceCoverage, SourceState, UnitRecord};
+    use crate::map::model::{Entry, Mapping, RunSource, SourceCoverage, SourceState, UnitRecord};
 
     const NOW: u64 = 1_800_000_000_000;
 
@@ -263,19 +285,19 @@ mod tests {
     #[test]
     fn the_status_says_what_the_run_is_doing() {
         let mut s = state();
-        assert_eq!(report(&s, NOW).status, "up_to_date");
+        assert_eq!(report(&s, NOW, None).status, "up_to_date");
 
         s.run.running = true;
-        assert_eq!(report(&s, NOW).status, "syncing");
+        assert_eq!(report(&s, NOW, None).status, "syncing");
 
         s.run.updated_ms = NOW - STOPPED_AFTER_MS - 1;
-        let stopped = report(&s, NOW);
+        let stopped = report(&s, NOW, None);
         assert_eq!((stopped.status, stopped.run.running, stopped.run.stopped), ("stopped", false, true));
 
         s.run = Default::default();
         s.run.failed = true;
         s.run.message = "the API key was rejected".into();
-        let failed = report(&s, NOW);
+        let failed = report(&s, NOW, None);
         assert_eq!((failed.status, failed.run.message.as_str()), ("failed", "the API key was rejected"));
     }
 
@@ -286,7 +308,7 @@ mod tests {
         s.run.step = STEP_BOUNDARIES;
         s.run.mapping = Some(Mapping { source: "ios".into(), part: 2, parts: 5 });
 
-        let repos = report(&s, NOW).repos;
+        let repos = report(&s, NOW, None).repos;
 
         assert_eq!(repos.iter().map(|r| r.status).collect::<Vec<_>>(), vec!["mapped", "mapping", "waiting"]);
         assert_eq!((repos[1].part, repos[1].parts), (Some(2), Some(5)));
@@ -294,10 +316,10 @@ mod tests {
         assert_eq!(repos[0].commit.as_deref(), Some("0123456789ab"));
 
         s.run.step = crate::map::model::STEP_DOCS;
-        assert!(report(&s, NOW).repos.iter().all(|r| r.status == "mapped"), "after boundaries every repo is mapped");
+        assert!(report(&s, NOW, None).repos.iter().all(|r| r.status == "mapped"), "after boundaries every repo is mapped");
 
         s.run.step = STEP_READ;
-        assert!(report(&s, NOW).repos.iter().all(|r| r.status == "waiting"), "while reading nothing is mapped yet");
+        assert!(report(&s, NOW, None).repos.iter().all(|r| r.status == "waiting"), "while reading nothing is mapped yet");
     }
 
     #[test]
@@ -306,7 +328,7 @@ mod tests {
         s.run.active = vec!["busy".into()];
         s.run.queue = vec!["later".into(), "next".into()];
 
-        let docs = report(&s, NOW).docs;
+        let docs = report(&s, NOW, None).docs;
         let order: Vec<(&str, &str)> = docs.iter().map(|d| (d.id.as_str(), d.status)).collect();
 
         assert_eq!(order, vec![("busy", "writing"), ("broken", "failed"), ("later", "waiting"), ("next", "waiting"), ("done", "written")]);
@@ -325,16 +347,18 @@ mod tests {
         s.units.insert("f".into(), unit("f", None, Some(LeftoverKind::FileLevel), "e.sql"));
         s.units.insert("g".into(), unit("g", None, None, "g.ts"));
 
-        let sync = report(&s, NOW);
+        let sync = report(&s, NOW, None);
 
         assert_eq!(sync.docs.iter().find(|d| d.id == "done").unwrap().lines, 20);
-        assert_eq!(sync.unclaimed, Unclaimed { count: 5, dead: 1, missed_entry: 1, file_level: 1, other: 1 });
+        assert_eq!(sync.unclaimed, Unclaimed { count: 5, dead: 1, missed_entry: 1, file_level: 2, other: 1, files: 1 });
+        let u = &sync.unclaimed;
+        assert_eq!(u.dead + u.missed_entry + u.file_level + u.other, u.count, "the kinds add up to the total");
     }
 
     #[test]
     fn a_map_from_before_times_were_kept_says_so() {
         let s = state();
-        let sync = report(&s, NOW);
+        let sync = report(&s, NOW, None);
 
         assert!(!sync.recorded);
         assert_eq!(sync.run.started_at, None);
@@ -345,8 +369,81 @@ mod tests {
         let mut s = state();
         s.units.insert("a".into(), unit("a", Some("done"), None, "secret_path_marker.ts"));
 
-        let json = serde_json::to_string(&report(&s, NOW)).unwrap();
+        let json = serde_json::to_string(&report(&s, NOW, None)).unwrap();
 
         assert!(!json.contains("secret_path_marker"), "{json}");
+    }
+
+    #[test]
+    fn the_lock_says_whether_a_running_sync_is_alive() {
+        let mut s = state();
+        s.run.running = true;
+        s.run.updated_ms = NOW - STOPPED_AFTER_MS - 60_000;
+
+        assert_eq!(report(&s, NOW, Some(true)).status, "syncing", "a long model call or a prompt is not a stop");
+        s.run.updated_ms = NOW - 1_000;
+        assert_eq!(report(&s, NOW, Some(false)).status, "stopped", "nobody holds the lock: the scan has died");
+    }
+
+    #[test]
+    fn without_the_lock_ten_quiet_minutes_mean_stopped() {
+        let mut s = state();
+        s.run.running = true;
+        s.run.updated_ms = NOW - STOPPED_AFTER_MS;
+        assert_eq!(report(&s, NOW, None).status, "syncing");
+
+        s.run.updated_ms = NOW - STOPPED_AFTER_MS - 1;
+        assert_eq!(report(&s, NOW, None).status, "stopped");
+    }
+
+    #[test]
+    fn a_budget_stop_and_an_old_failed_run_are_told_apart() {
+        let mut s = state();
+        s.run.failed = true;
+        s.run.paused = true;
+        assert_eq!(report(&s, NOW, None).status, "paused");
+
+        s.run = Default::default();
+        s.run.phase = "failed".into();
+        assert_eq!(report(&s, NOW, None).status, "failed", "a run saved before `failed` was kept");
+    }
+
+    #[test]
+    fn a_first_sync_lists_every_repo_before_it_is_mapped() {
+        let mut s = State::new();
+        s.run.running = true;
+        s.run.step = STEP_BOUNDARIES;
+        s.run.updated_ms = NOW;
+        s.run.sources = ["api", "ios"].iter().map(|n| RunSource { name: n.to_string(), branch: "main".into() }).collect();
+        s.run.mapping = Some(Mapping { source: "api".into(), part: 1, parts: 3 });
+
+        let repos = report(&s, NOW, Some(true)).repos;
+
+        assert_eq!(repos.iter().map(|r| (r.name.as_str(), r.status)).collect::<Vec<_>>(), vec![("api", "mapping"), ("ios", "waiting")]);
+        assert_eq!(repos[1].commit, None);
+    }
+
+    #[test]
+    fn step_one_without_a_part_maps_nothing_yet() {
+        let mut s = state();
+        s.run.running = true;
+        s.run.step = STEP_BOUNDARIES;
+
+        assert!(report(&s, NOW, Some(true)).repos.iter().all(|r| r.status == "mapped" && r.part.is_none()));
+    }
+
+    #[test]
+    fn the_field_names_the_page_reads_stay_put() {
+        let mut s = state();
+        s.run.started_ms = NOW - 60_000;
+        s.run.finished_ms = Some(NOW - 1_000);
+        let json = serde_json::to_value(report(&s, NOW, Some(false))).unwrap();
+
+        for path in ["/now", "/status", "/recorded", "/run/updated_at", "/run/finished_at", "/run/started_at", "/run/step", "/run/map_only", "/run/paused",
+            "/coverage/percent", "/coverage/total_lines", "/spend/dollars", "/spend/calls", "/spend/input", "/spend/output",
+            "/unclaimed/count", "/unclaimed/dead", "/unclaimed/missed_entry", "/unclaimed/file_level", "/unclaimed/other",
+            "/repos/0/status", "/repos/0/total_lines", "/repos/0/claimed_lines", "/docs/0/status", "/docs/0/lines", "/active", "/queue"] {
+            assert!(json.pointer(path).is_some(), "{path} missing from {json}");
+        }
     }
 }

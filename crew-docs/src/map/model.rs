@@ -246,7 +246,7 @@ pub struct RunStatus {
     pub done: u32,
     pub total: u32,
     pub updated_ms: u64,
-    /// Which of the [`STEPS`] the run is at.
+    /// Which step the run is at, from [`STEP_READ`] to [`STEP_OVERVIEW`].
     #[serde(default)]
     pub step: u8,
     /// The source and part whose boundaries are being drawn, while they are.
@@ -262,10 +262,22 @@ pub struct RunStatus {
     /// What this run's model calls cost. Runs saved before it was kept have none.
     #[serde(default)]
     pub spend: Spend,
+    /// It stopped because the monthly budget would not cover the next step, not because of a fault.
+    #[serde(default)]
+    pub paused: bool,
+    /// Every source this run covers, in the order they are mapped, including those not mapped yet.
+    #[serde(default)]
+    pub sources: Vec<RunSource>,
 }
 
-/// The steps of a run, in order. A run may skip one that has nothing to do.
-pub const STEPS: [&str; 6] = ["Read the code", "Draw boundaries", "Write docs", "Sort into areas", "Write area pages", "Write overview"];
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+pub struct RunSource {
+    pub name: String,
+    pub branch: String,
+}
+
+/// The steps of a run, in order (the sync page names them): read the code, draw boundaries, write
+/// docs, sort into areas, write area pages, write the overview. A run may skip one with nothing to do.
 pub const STEP_READ: u8 = 0;
 pub const STEP_BOUNDARIES: u8 = 1;
 pub const STEP_DOCS: u8 = 2;

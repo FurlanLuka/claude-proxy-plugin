@@ -10,7 +10,7 @@ use tracing::warn;
 
 use crate::serve::status::{self, SharedStatus};
 use crate::view::api;
-use crate::view::cache::IndexCache;
+use crate::view::cache::MapCache;
 use crate::view::mcp;
 
 /// The sync page: how a sync is going, and the map's health when idle.
@@ -43,7 +43,7 @@ struct Site {
     /// the map through DNS rebinding.
     hosts: Vec<String>,
     status: Option<SharedStatus>,
-    index: IndexCache,
+    index: MapCache,
 }
 
 impl View {
@@ -60,7 +60,7 @@ impl View {
         let mut hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")];
         hosts.extend(extra.iter().cloned());
 
-        Ok(Self::spawn(server, Site { output, hosts, status: None, index: IndexCache::default() }))
+        Ok(Self::spawn(server, Site { output, hosts, status: None, index: MapCache::default() }))
     }
 
     /// Binds exactly `listen` for `crew-docs serve`, with no fallback port: agents keep the MCP URL.
@@ -79,16 +79,20 @@ impl View {
             }
         }
 
-        Ok(Self::spawn(server, Site { output, hosts: allowed, status: Some(status), index: IndexCache::default() }))
+        Ok(Self::spawn(server, Site { output, hosts: allowed, status: Some(status), index: MapCache::default() }))
     }
 
     fn spawn(server: Server, site: Site) -> Self {
         let server = Arc::new(server);
         let addr = server.server_addr().to_ip().expect("bound to an IP address");
         let serving = server.clone();
+        let site = Arc::new(site);
+        // Each request on its own thread: a page asks for its script, styles and data at once, and a
+        // search that builds the index must not hold up the others.
         let handle = std::thread::spawn(move || {
             for request in serving.incoming_requests() {
-                respond(request, &site);
+                let site = site.clone();
+                std::thread::spawn(move || respond(request, &site));
             }
         });
 
@@ -154,6 +158,27 @@ fn origin_allowed(request: &Request, site: &Site) -> bool {
 
 type Reply = (u16, &'static str, Vec<u8>);
 
+/// What versions the page's scripts and styles: a hash of all of them, so a new build is fetched anew.
+fn asset_version() -> &'static str {
+    static VERSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    VERSION.get_or_init(|| crate::util::fnv1a_hex([SYNC_JS, SYNC_CSS, FIND_JS, FIND_CSS].concat().as_bytes())[..10].to_string())
+}
+
+/// A page with its assets versioned and its first data inlined, so it draws without waiting for a
+/// second round trip. The data block is not a script: the content policy allows no inline scripts.
+fn page(html: &str, boot: Option<String>) -> Vec<u8> {
+    let version = asset_version();
+    let mut html = html.replace(".js\"", &format!(".js?v={version}\"")).replace(".css\"", &format!(".css?v={version}\""));
+
+    if let Some(data) = boot {
+        // `</` would end the block early; JSON reads `<\/` the same.
+        let block = format!("<script type=\"application/json\" id=\"boot\">{}</script>\n</body>", data.replace("</", "<\\/"));
+        html = html.replacen("</body>", &block, 1);
+    }
+
+    html.into_bytes()
+}
+
 fn plain(status: u16, text: &str) -> Reply {
     (status, "text/plain; charset=utf-8", text.as_bytes().to_vec())
 }
@@ -178,10 +203,10 @@ fn respond(mut request: Request, site: &Site) {
         }
     } else {
         match path.as_str() {
-            "/" | "/index.html" => (200, "text/html; charset=utf-8", SYNC_HTML.as_bytes().to_vec()),
+            "/" | "/index.html" => (200, "text/html; charset=utf-8", page(SYNC_HTML, api::boot_sync(&site.index, &site.output))),
             "/sync.js" => (200, "text/javascript; charset=utf-8", SYNC_JS.as_bytes().to_vec()),
             "/sync.css" => (200, "text/css; charset=utf-8", SYNC_CSS.as_bytes().to_vec()),
-            "/find" | "/find/" => (200, "text/html; charset=utf-8", FIND_HTML.as_bytes().to_vec()),
+            "/find" | "/find/" => (200, "text/html; charset=utf-8", page(FIND_HTML, api::boot_search(&site.index, &site.output))),
             "/find.js" => (200, "text/javascript; charset=utf-8", FIND_JS.as_bytes().to_vec()),
             "/find.css" => (200, "text/css; charset=utf-8", FIND_CSS.as_bytes().to_vec()),
             "/server.json" => match &site.status {
@@ -192,6 +217,12 @@ fn respond(mut request: Request, site: &Site) {
         }
     };
 
+    // Scripts and styles are asked for by a versioned URL, so a browser may keep them; everything else
+    // changes with the map.
+    let cache = match content_type {
+        "text/javascript; charset=utf-8" | "text/css; charset=utf-8" if query.starts_with("v=") => "public, max-age=31536000, immutable",
+        _ => "no-store",
+    };
     let response = Response::from_data(body)
         .with_status_code(status)
         .with_header(header("Content-Type", content_type))
@@ -201,7 +232,7 @@ fn respond(mut request: Request, site: &Site) {
         ))
         .with_header(header("X-Content-Type-Options", "nosniff"))
         .with_header(header("Referrer-Policy", "no-referrer"))
-        .with_header(header("Cache-Control", "no-store"));
+        .with_header(header("Cache-Control", cache));
 
     if let Err(e) = request.respond(response) {
         warn!(error = %e, "view response failed");
@@ -390,5 +421,47 @@ mod tests {
         let taken: SocketAddr = format!("127.0.0.1:{}", view.port()).parse().unwrap();
 
         assert!(View::serve(dir.path().to_path_buf(), taken, &[], status).is_err());
+    }
+
+    fn raw_get(port: u16, path: &str) -> String {
+        let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        write!(stream, "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+        raw
+    }
+
+    #[test]
+    fn pages_arrive_with_their_data_and_versioned_assets_that_can_be_kept() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut state = crate::map::model::State::new();
+        state.run.message = "a </script> in a message".into();
+        crate::map::store::save_state(dir.path(), &state).unwrap();
+        let view = View::start(dir.path().to_path_buf(), 0).unwrap();
+        let port = view.port();
+
+        let sync = raw_get(port, "/");
+        let find = raw_get(port, "/find");
+        let script = sync.split("src=\"").nth(1).unwrap().split('"').next().unwrap().to_string();
+        let asset = raw_get(port, &script);
+
+        assert!(sync.contains("<script type=\"application/json\" id=\"boot\">"), "{sync}");
+        assert!(sync.contains("a <\\/script> in a message"), "the data cannot end its block early");
+        assert!(find.contains("id=\"boot\"") && find.contains("\"meta\""));
+        assert!(script.starts_with("/sync.js?v="), "{script}");
+        assert!(asset.to_lowercase().contains("cache-control: public, max-age=31536000, immutable"), "{asset}");
+        assert!(sync.to_lowercase().contains("cache-control: no-store"));
+    }
+
+    #[test]
+    fn without_a_map_the_pages_still_load_and_sync_says_why() {
+        let dir = tempfile::tempdir().unwrap();
+        let view = View::start(dir.path().to_path_buf(), 0).unwrap();
+        let port = view.port();
+
+        assert!(raw_get(port, "/").starts_with("HTTP/1.1 200"));
+        let (status, body) = get(port, "/sync", &format!("127.0.0.1:{port}"));
+        assert_eq!(status, 404);
+        assert!(body.contains("no map yet: run crew-docs scan"), "the page matches this text: {body}");
     }
 }

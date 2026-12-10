@@ -10,7 +10,6 @@
   const big = (n) => (n >= 1e6 ? (n / 1e6).toFixed(1) + "M" : n >= 1e4 ? Math.round(n / 1e3) + "k" : n >= 1e3 ? (n / 1e3).toFixed(1) + "k" : String(n));
   const full = (n) => n.toLocaleString("en-US");
   const money = (n) => "$" + n.toFixed(2);
-  const cut = (name) => name.split(":")[0].trim();
   const chip = (cls, text, live) => { const c = el("span", "chip " + cls); if (live) c.appendChild(el("span", "dot")); c.appendChild(document.createTextNode(text)); return c; };
   const bar = (share, cls) => { const b = el("div", "bar" + (cls ? " " + cls : "")), f = el("div"); f.style.width = Math.max(0, Math.min(100, share * 100)) + "%"; b.appendChild(f); return b; };
   const docLink = (id) => "/find#doc/" + encodeURIComponent(id);
@@ -44,6 +43,8 @@
 
   function headline() {
     const run = sync.run, written = by("written").length, failed = by("failed").length;
+    if (sync.status === "paused") return ["Paused for the monthly budget", "The next step would cost more than this month has left. Docs that were not written stay queued, and the sync goes on when the month turns or the limit is raised."];
+    if (sync.status === "up_to_date" && run.map_only) return ["Boundaries drawn, no docs written", `This sync only mapped the code into ${plural(sync.docs.length, "feature or system", "features and systems")}, without writing docs. A sync with an API key writes them.`];
     if (sync.status === "failed") {
       const why = run.message ? run.message.charAt(0).toUpperCase() + run.message.slice(1).replace(/\.?$/, ".") : "It ended with an error.";
       return ["The sync stopped", `${why} Docs that were not written stay queued, and the next sync picks up where this one stopped.`];
@@ -58,6 +59,7 @@
     if (run.step === 1 && mapping) return [DOING[1], `Deciding which code belongs to which feature in ${mapping.name}${mapping.parts > 1 ? `, part ${mapping.part} of ${mapping.parts}` : ""}. Docs are written once every repo is mapped.`];
     if (run.step === 2) {
       const waiting = sync.queue.length, now = sync.active.length;
+      if (!run.total) return [DOING[2], "Starting to write docs."];
       return [DOING[2], `${run.done} of ${run.total} written. ${now} ${now === 1 ? "is" : "are"} being written now, ${waiting} ${waiting === 1 ? "is" : "are"} waiting.`];
     }
     return [DOING[run.step] || "Syncing", run.phase ? run.phase.charAt(0).toUpperCase() + run.phase.slice(1) + "." : ""];
@@ -67,11 +69,11 @@
     const box = $("run"), run = sync.run; box.textContent = "";
     const top = el("div", "run-top");
     const status = sync.status;
-    top.appendChild(status === "failed" || status === "stopped" ? chip("is-bad", status === "failed" ? "Failed" : "Stopped") : status === "syncing" ? chip("is-now", "Syncing", true) : chip("is-good", "Up to date"));
+    top.appendChild(status === "failed" || status === "stopped" ? chip("is-bad", status === "failed" ? "Failed" : "Stopped") : status === "paused" ? chip("", "Paused") : status === "syncing" ? chip("is-now", "Syncing", true) : chip("is-good", "Up to date"));
     let when = "";
     if (status === "syncing") when = `Updated ${ago(sync.now - run.updated_at)} ago`;
     else if (status === "stopped") when = `Last saved ${ago(sync.now - run.updated_at)} ago`;
-    else if (run.finished_at) when = `${status === "failed" ? "Stopped" : "Last sync finished"} ${ago(sync.now - run.finished_at)} ago`;
+    else if (run.finished_at) when = `${status === "up_to_date" ? "Last sync finished" : "Stopped"} ${ago(sync.now - run.finished_at)} ago`;
     else when = "When the last sync ran was not recorded";
     top.appendChild(el("span", "small muted", when));
     const [title, text] = headline();
@@ -79,18 +81,19 @@
 
     if (server) box.appendChild(server);
 
-    if (status !== "up_to_date") {
+    if (status !== "up_to_date" && !(status === "syncing" && run.step === 2 && !run.total)) {
       const done = run.step === 2 && run.total ? (2 + run.done / run.total) / STEPS.length : run.step / STEPS.length;
       const m = el("div", "meter");
-      m.append(bar(done, "is-tall" + (status === "syncing" ? "" : " is-bad")), el("span", "num", Math.round(done * 100) + "%"));
+      m.append(bar(done, "is-tall" + (status === "syncing" || status === "paused" ? "" : " is-bad")), el("span", "num", Math.round(done * 100) + "%"));
       box.appendChild(m);
     }
 
     const steps = el("ol", "steps");
     STEPS.forEach(([name, about], i) => {
-      const finished = status === "up_to_date" || i < run.step;
+      // A map-only sync draws boundaries and stops: the writing steps did not happen.
+      const finished = status === "up_to_date" ? !(run.map_only && i > 1) : i < run.step;
       const now = !finished && i === run.step;
-      const li = el("li", finished ? "is-done" : now ? (status === "syncing" ? "is-now" : "is-bad") : ""), b = el("b");
+      const li = el("li", finished ? "is-done" : now ? (status === "syncing" ? "is-now" : status === "paused" ? "" : "is-bad") : ""), b = el("b");
       if (finished) {
         const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg"); svg.setAttribute("viewBox", "0 0 14 14"); svg.setAttribute("class", "tick");
         const p = document.createElementNS("http://www.w3.org/2000/svg", "path"); p.setAttribute("d", "m3 7.4 2.6 2.6L11 4.6"); p.setAttribute("fill", "none"); p.setAttribute("stroke", "currentColor"); p.setAttribute("stroke-width", "1.8"); p.setAttribute("stroke-linecap", "round"); p.setAttribute("stroke-linejoin", "round");
@@ -165,7 +168,7 @@
     const limit = showAll ? list.length : 10;
     list.slice(0, limit).forEach((d) => {
       const tr = el("tr", d.status === "writing" ? "is-now" : ""), name = el("td"), a = el("a");
-      a.href = docLink(d.id); a.appendChild(el("b", null, cut(d.name))); name.appendChild(a);
+      a.href = docLink(d.id); a.appendChild(el("b", null, d.name)); name.appendChild(a);
       name.appendChild(el("small", null, `${d.kind === "system" ? "System" : "Feature"}${d.area ? " · " + d.area : ""}`));
       if (d.error) name.appendChild(el("span", "err", d.error));
       const status = el("td");
@@ -188,7 +191,7 @@
     const failed = by("failed");
     if (failed.length) {
       const p = pane("is-bad", "Needs attention", failed.length), ul = el("ul", "list");
-      failed.forEach((d) => { const li = el("li"), s = el("span"), a = el("a"); a.href = docLink(d.id); a.appendChild(el("b", null, cut(d.name))); s.append(a, el("small", null, d.error || "Failed without a message.")); li.appendChild(s); ul.appendChild(li); });
+      failed.forEach((d) => { const li = el("li"), s = el("span"), a = el("a"); a.href = docLink(d.id); a.appendChild(el("b", null, d.name)); s.append(a, el("small", null, d.error || "Failed without a message.")); li.appendChild(s); ul.appendChild(li); });
       p.appendChild(ul);
     }
 
@@ -202,7 +205,7 @@
         const p = pane("is-active", "Writing now", sync.active.length), ul = el("ul", "list live");
         sync.active.forEach((id) => {
           const d = docs.get(id); if (!d) return;
-          const li = el("li"), s = el("span"); s.append(el("b", null, cut(d.name)), el("small", null, `${d.kind === "system" ? "System" : "Feature"} · ${full(d.lines)} lines`));
+          const li = el("li"), s = el("span"); s.append(el("b", null, d.name), el("small", null, `${d.kind === "system" ? "System" : "Feature"} · ${full(d.lines)} lines`));
           li.append(el("span", "dot"), s); ul.appendChild(li);
         });
         p.appendChild(ul);
@@ -212,7 +215,7 @@
     const queue = sync.queue.map((id) => docs.get(id)).filter(Boolean);
     if (queue.length) {
       const p = pane("", "Up next", queue.length), ul = el("ul", "list");
-      queue.slice(0, 5).forEach((d) => { const li = el("li"); li.append(el("span", null, cut(d.name)), el("span", "n", big(d.lines))); ul.appendChild(li); });
+      queue.slice(0, 5).forEach((d) => { const li = el("li"); li.append(el("span", null, d.name), el("span", "n", big(d.lines))); ul.appendChild(li); });
       p.appendChild(ul); if (queue.length > 5) p.appendChild(el("p", null, `and ${queue.length - 5} more`));
     }
 
@@ -221,7 +224,7 @@
       n.appendChild(document.createTextNode(" ")); n.appendChild(el("span", null, "symbols"));
       p.append(n, el("p", null, `Code no feature or system owns: ${(100 - sync.coverage.percent).toFixed(1)}% of all lines.`));
       const ul = el("ul", "list");
-      [["dead", "Likely dead code", "Nothing calls it and it calls nothing"], ["missed_entry", "Missed starting points", "Connected code the map found no way into"], ["file_level", "Whole files", "Languages the map cannot read inside"], ["other", "Not placed yet", "Waiting for the next sync to decide"]].forEach(([k, label, about]) => {
+      [["dead", "Likely dead code", "Nothing calls it and it calls nothing"], ["missed_entry", "Missed starting points", "Connected code the map found no way into"], ["file_level", "Whole files", `${plural(u.files, "file", "files")} in languages the map cannot read inside`], ["other", "Not placed yet", "Waiting for the next sync to decide"]].forEach(([k, label, about]) => {
         if (!u[k]) return;
         const li = el("li"), s = el("span"); s.append(el("b", null, label), el("small", null, about)); li.append(s, el("span", "n", full(u[k]))); ul.appendChild(li);
       });
@@ -266,14 +269,19 @@
     ["stats", "repos", "docs", "side"].forEach((id) => { $(id).textContent = ""; });
   }
 
+  async function fetchSync() {
+    const response = await fetch("/sync", { cache: "no-store" });
+    const body = await response.json();
+    if (!response.ok) throw new Error(body && body.error ? body.error : `${response.status} from /sync`);
+    return body;
+  }
+
   async function poll() {
     let next = SLOW_MS;
     try {
-      const response = await fetch("/sync", { cache: "no-store" });
-      const body = await response.json();
-      if (!response.ok) throw new Error(body && body.error ? body.error : `${response.status} from /sync`);
+      // The sync and the server's line are asked for together: one round trip, not two.
+      const [body] = await Promise.all([fetchSync(), loadServer()]);
       sync = body;
-      await loadServer();
       render();
       if (sync.status === "syncing") next = FAST_MS;
     } catch (err) {
@@ -281,5 +289,11 @@
     }
     setTimeout(poll, next);
   }
-  poll();
+
+  // The page arrives with the sync's state inlined, so it draws before its first request.
+  const boot = document.getElementById("boot");
+  if (boot) {
+    try { sync = JSON.parse(boot.textContent); render(); } catch (_) { sync = null; }
+  }
+  setTimeout(poll, sync ? (sync.status === "syncing" ? FAST_MS : 0) : 0);
 })();

@@ -1,5 +1,6 @@
-//! The JSON API the search UI reads: `/search`, `/docs/:id`, `/areas`, `/areas/:id` and `/meta`, all
-//! answered from the map's state.json through a search index that is rebuilt only when the file changes.
+//! The JSON the two pages read: `/search`, `/docs/:id`, `/areas`, `/areas/:id` and `/meta` for search,
+//! `/sync` for the sync page. All answered from the map's state.json, reloaded when it changes; the
+//! search index is built only when a search needs it.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
@@ -13,7 +14,7 @@ use crate::map::model::{Called, Entry, State};
 use crate::search::index::{split_technical, split_walkthrough, CodeKind, Doc, DocKind, Index, Part, OTHER_AREA};
 use crate::search::query::MAX_QUERY_CHARS;
 use crate::search::rank::{self, CodeTab, Matched};
-use crate::view::cache::IndexCache;
+use crate::view::cache::MapCache;
 use crate::view::sync;
 
 const DEFAULT_LIMIT: usize = 20;
@@ -55,7 +56,7 @@ impl ApiError {
 }
 
 /// Answers an API path, or `None` when `path` is not one.
-pub fn respond(path: &str, query: &str, cache: &IndexCache, output: &Path) -> Option<Result<Value, ApiError>> {
+pub fn respond(path: &str, query: &str, cache: &MapCache, output: &Path) -> Option<Result<Value, ApiError>> {
     let segments: Vec<&str> = path.trim_matches('/').split('/').collect();
     let route = match segments.as_slice() {
         ["search"] => Route::Search,
@@ -84,15 +85,13 @@ enum Route<'a> {
     Sync,
 }
 
-fn answer(route: Route, query: &str, cache: &IndexCache, output: &Path) -> Result<Value, ApiError> {
+fn answer(route: Route, query: &str, cache: &MapCache, output: &Path) -> Result<Value, ApiError> {
     let params = parse_query(query)?;
 
-    // The sync page polls during a run; it needs the state, never the search index.
-    if let Route::Sync = route {
-        let state = cache.state(output)?;
-        return Ok(serde_json::to_value(sync::report(&state, crate::util::now_ms())).unwrap_or(Value::Null));
-    }
-
+    let route = match route {
+        Route::Sync => return sync_answer(cache, output),
+        other => other,
+    };
     let (state, index) = cache.get(output)?;
 
     match route {
@@ -101,8 +100,28 @@ fn answer(route: Route, query: &str, cache: &IndexCache, output: &Path) -> Resul
         Route::Areas => Ok(areas(&state, &index)),
         Route::Area(id) => area(&state, &index, &decode(id)?),
         Route::Meta => Ok(meta(&state, &index)),
-        Route::Sync => unreachable!("answered above"),
+        Route::Sync => sync_answer(cache, output),
     }
+}
+
+/// The sync report for the sync page to draw before its first poll; `None` when there is no map.
+pub fn boot_sync(cache: &MapCache, output: &Path) -> Option<String> {
+    sync_answer(cache, output).ok().map(|value| value.to_string())
+}
+
+/// What the search page shows before anything is typed: the map's meta and its areas.
+pub fn boot_search(cache: &MapCache, output: &Path) -> Option<String> {
+    let (state, index) = cache.get(output).ok()?;
+
+    Some(json!({ "meta": meta(&state, &index), "areas": areas(&state, &index) }).to_string())
+}
+
+/// The sync page polls this during a run: it reads the state, never the search index.
+fn sync_answer(cache: &MapCache, output: &Path) -> Result<Value, ApiError> {
+    let state = cache.state(output)?;
+    let report = sync::report(&state, crate::util::now_ms(), crate::pipeline::lock::is_held(output));
+
+    serde_json::to_value(report).map_err(|_| ApiError::Unreadable)
 }
 
 // ---------- /search ----------

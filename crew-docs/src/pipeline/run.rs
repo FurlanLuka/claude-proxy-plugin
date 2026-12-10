@@ -52,7 +52,7 @@ pub fn save(output: &Path, state: &mut State) -> Result<()> {
     store::save_state(output, state)
 }
 
-/// Moves the run to one of the [`crate::map::model::STEPS`]; drawing boundaries also says which part.
+/// Moves the run to a step (`STEP_READ` …); drawing boundaries also says which part.
 pub fn set_step(state: &mut State, step: u8, mapping: Option<Mapping>) {
     state.run.step = step;
     state.run.mapping = mapping;

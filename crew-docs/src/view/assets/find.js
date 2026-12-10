@@ -12,15 +12,30 @@
   const docRoute = (id) => "doc/" + encodeURIComponent(id);
   const areaRoute = (id) => "area/" + encodeURIComponent(id);
   const PAGE = 15;
-  const QUIET_MS = 120;
+  const QUIET_MS = 60;
+  // Answers are kept this long: typing back over a query or reopening a doc needs no round trip.
+  const KEEP_MS = 30000;
+  const kept = new Map();
 
-  async function get(path) {
+  async function fetchJson(path) {
     const response = await fetch(path, { cache: "no-store" });
     let body = null;
     try { body = await response.json(); } catch (_) { /* an empty or broken body is reported below */ }
     if (!response.ok) throw new Error((body && body.error) || `${response.status} from ${path}`);
     return body;
   }
+
+  // The same path asked twice within KEEP_MS shares one request and one answer.
+  function get(path) {
+    const hit = kept.get(path);
+    if (hit && Date.now() - hit.at < KEEP_MS) return hit.answer;
+    const answer = fetchJson(path);
+    kept.set(path, { at: Date.now(), answer });
+    answer.catch(() => kept.delete(path));
+    if (kept.size > 200) kept.delete(kept.keys().next().value);
+    return answer;
+  }
+  const prefetch = (path) => { get(path).catch(() => { /* shown when opened */ }); };
 
   // ---------- text ----------
 
@@ -173,6 +188,9 @@
       if (!p || p.section === "what") to.code = CODE_SECTION[c.kind];
     }
     a.onclick = (ev) => { if (ev.metaKey || ev.ctrlKey || ev.shiftKey) return; ev.preventDefault(); go(docRoute(r.id), to); };
+    // Start loading the doc as soon as the pointer or the keyboard reaches it.
+    a.addEventListener("pointerenter", () => prefetch("/docs/" + encodeURIComponent(r.id)), { once: true });
+    a.addEventListener("focus", () => prefetch("/docs/" + encodeURIComponent(r.id)), { once: true });
     return a;
   }
 
@@ -244,6 +262,8 @@
       return;
     }
     res.results.forEach((r) => results.appendChild(res.kind === "docs" ? docRow(r, res.terms) : codeRow(r, res.terms)));
+    // The first result is the likeliest to be opened.
+    if (res.kind === "docs" && res.results[0]) prefetch("/docs/" + encodeURIComponent(res.results[0].id));
     if (res.total > res.results.length) {
       const more = el("button", "more", `Show ${Math.min(PAGE, res.total - res.results.length)} more of ${res.total}`);
       more.onclick = () => { shown += PAGE; refresh(); };
@@ -289,7 +309,11 @@
   function mark(scroll) {
     const all = rows(); cursor = Math.max(0, Math.min(all.length - 1, cursor));
     all.forEach((r, i) => r.classList.toggle("is-on", i === cursor && !!q.value.trim()));
-    if (scroll && all[cursor]) all[cursor].scrollIntoView({ block: "nearest" });
+    if (scroll && all[cursor]) {
+      all[cursor].scrollIntoView({ block: "nearest" });
+      const href = all[cursor].getAttribute("href");
+      if (href && href.startsWith("#doc/")) prefetch("/docs/" + href.slice(5));
+    }
   }
   function onQuery() {
     shown = PAGE; cursor = 0; lastQuery = q.value.trim();
@@ -519,7 +543,10 @@
 
   async function start() {
     try {
-      [meta, areas] = await Promise.all([get("/meta"), get("/areas")]);
+      // The page arrives with the map's meta and areas inlined; only without them is there a request.
+      const boot = document.getElementById("boot");
+      const inlined = boot ? JSON.parse(boot.textContent) : null;
+      [meta, areas] = inlined ? [inlined.meta, inlined.areas] : await Promise.all([get("/meta"), get("/areas")]);
       const mapped = [meta.features && plural(meta.features, "feature", "features"), meta.systems && plural(meta.systems, "system", "systems")].filter(Boolean).join(", ");
       $("ask-sub").textContent = `${mapped} mapped across ${plural(meta.repos.length, "repo", "repos")}. Search what they do, how they work, and the routes, functions and files behind them.`;
       $("foot").textContent = "Searching " + meta.repos.join(", ");

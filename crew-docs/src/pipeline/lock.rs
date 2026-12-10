@@ -43,6 +43,22 @@ impl Lock {
     }
 }
 
+/// Whether a scan holds `output` now: `Some(true)` while one runs, `Some(false)` when none does (a
+/// run that died lets go), `None` when that cannot be told.
+pub fn is_held(output: &Path) -> Option<bool> {
+    let file = match OpenOptions::new().write(true).open(output.join(LOCK_FILE)) {
+        Ok(file) => file,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Some(false),
+        Err(_) => return None,
+    };
+
+    match file.try_lock() {
+        Ok(()) => Some(false),
+        Err(TryLockError::WouldBlock) => Some(true),
+        Err(TryLockError::Error(_)) => None,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -55,6 +71,11 @@ mod tests {
         assert!(Lock::acquire(dir.path()).unwrap_err().to_string().contains("another crew-docs scan"));
 
         drop(first);
+
+        assert_eq!(is_held(dir.path()), Some(false));
+        let again = Lock::acquire(dir.path()).unwrap();
+        assert_eq!(is_held(dir.path()), Some(true));
+        drop(again);
 
         // The file a finished or crashed run leaves behind does not hold the folder.
         assert!(dir.path().join(LOCK_FILE).exists());

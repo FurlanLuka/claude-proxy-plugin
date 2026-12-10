@@ -1,4 +1,5 @@
-//! The map and its search index, loaded once and kept until state.json changes.
+//! The map's state, and its search index once a search asks for it, loaded once and kept until
+//! state.json changes.
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
@@ -45,11 +46,11 @@ struct Cached {
 /// The map, and its search index once one is asked for, kept until state.json changes. The sync page
 /// polls the state every second during a run; only a search pays for building the index.
 #[derive(Default)]
-pub struct IndexCache {
+pub struct MapCache {
     cached: Mutex<Cached>,
 }
 
-impl IndexCache {
+impl MapCache {
     pub fn state(&self, output: &Path) -> Result<Arc<State>, ApiError> {
         let mut cached = self.cached.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
 
@@ -116,4 +117,49 @@ fn fresh(cached: &mut Cached, output: &Path) -> Result<Arc<State>, ApiError> {
     cached.index = None;
 
     Ok(state)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::model::Entry;
+
+    fn save(dir: &Path, slug: &str) {
+        let mut state = State::new();
+        state.entries.insert(slug.into(), Entry { slug: slug.into(), name: slug.into(), what_it_does: Some(format!("{slug} things")), ..Entry::default() });
+        store::save_state(dir, &state).unwrap();
+    }
+
+    #[test]
+    fn a_changed_map_is_reloaded_and_its_index_rebuilt() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MapCache::default();
+        save(dir.path(), "alpha");
+
+        let (_, first) = cache.get(dir.path()).unwrap();
+        assert!(first.doc("alpha").is_some());
+
+        save(dir.path(), "beta");
+        std::thread::sleep(RECHECK_EVERY + Duration::from_millis(50));
+        let state = cache.state(dir.path()).unwrap();
+        let (_, second) = cache.get(dir.path()).unwrap();
+
+        assert!(state.entries.contains_key("beta"));
+        assert!(second.doc("beta").is_some() && second.doc("alpha").is_none(), "the index follows the state it was built from");
+    }
+
+    #[test]
+    fn a_broken_map_is_reported_and_a_fixed_one_loads() {
+        let dir = tempfile::tempdir().unwrap();
+        let cache = MapCache::default();
+
+        assert_eq!(cache.state(dir.path()).unwrap_err(), ApiError::NoMap);
+
+        std::fs::write(store::state_path(dir.path()), "{ not json").unwrap();
+        assert_eq!(cache.state(dir.path()).unwrap_err(), ApiError::Unreadable);
+
+        save(dir.path(), "alpha");
+        std::thread::sleep(RECHECK_EVERY + Duration::from_millis(50));
+        assert!(cache.state(dir.path()).unwrap().entries.contains_key("alpha"));
+    }
 }

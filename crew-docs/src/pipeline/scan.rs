@@ -17,7 +17,7 @@ use crate::map::assemble::{self, AssembleInput};
 use crate::map::catchup;
 use crate::map::coverage;
 use crate::map::decisions::{self, CandidateInfo, Plan};
-use crate::map::model::{RunStatus, State, TokenDay, STEP_BOUNDARIES, STEP_READ};
+use crate::map::model::{RunSource, RunStatus, State, TokenDay, STEP_BOUNDARIES, STEP_READ};
 use crate::map::second_look;
 use crate::map::store;
 use crate::parse::units::UnitParser;
@@ -52,7 +52,8 @@ pub fn run(config: &Config, options: &ScanOptions) -> Result<ScanSummary> {
     let map_only = options.llm.is_none();
 
     store::write_gitignore(output)?;
-    state.run = RunStatus { running: true, map_only, phase: "reading code".into(), started_ms: now_ms(), step: STEP_READ, ..RunStatus::default() };
+    let sources = config.sources.iter().map(|s| RunSource { name: s.name.clone(), branch: s.branch.clone() }).collect();
+    state.run = RunStatus { running: true, map_only, phase: "reading code".into(), started_ms: now_ms(), step: STEP_READ, sources, ..RunStatus::default() };
     save(output, &mut state)?;
 
     let result = run_steps(&mut state, config, options);
@@ -68,6 +69,7 @@ pub fn run(config: &Config, options: &ScanOptions) -> Result<ScanSummary> {
         Err(error) => {
             state.run.phase = "failed".into();
             state.run.failed = true;
+            state.run.paused = error.downcast_ref::<cost::SpendRefused>().is_some();
             state.run.message = format!("{error:#}");
             save(output, &mut state)?;
             return Err(error);

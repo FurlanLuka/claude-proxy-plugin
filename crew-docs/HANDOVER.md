@@ -69,7 +69,7 @@ Reported and left for a decision:
 - The overview prompt must name every entry, which makes "How it connects" long on a large map.
 - Truncated and refused calls are not counted in the token totals.
 - `write.rs` (about 700 lines) and `decisions.rs` (about 1,000) mix concerns and could be split like `scan.rs` was.
-- The log has no run id, and the live view words a few things differently from the Markdown docs ("repos" and "sources").
+- The log has no run id, and the sync page says "repos" where the Markdown docs and config say "sources".
 - `crew-docs eval` is a contributor command shown in the user-facing help.
 
 ## Second look (same day, after the review)
