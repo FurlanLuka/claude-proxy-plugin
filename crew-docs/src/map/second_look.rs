@@ -28,6 +28,9 @@ const FOLDER_SHARE: f64 = 0.6;
 /// With no model to ask, a file follows its folder only where the folder is plainly one entry's: that
 /// entry holds this share of it. A flat folder several entries share proves nothing about one file.
 const FOLDER_ALONE_SHARE: f64 = 0.85;
+/// Shares of a folder with less code than this say nothing: in a folder of three small files, the one
+/// that belongs to another entry is a tenth of it by accident.
+const FOLDER_ALONE_LINES: u32 = 400;
 /// An entry with at most this share of a folder is a visitor there, not a co-owner.
 const STRAY_SHARE: f64 = 0.1;
 /// Sure enough that two entries are one.
@@ -159,7 +162,9 @@ fn folder_strays(state: &State, scope: Option<&BTreeSet<String>>) -> Vec<Move> {
             let total = f64::from(by_entry.values().sum::<u32>().max(1));
             let share = |slug: &str| f64::from(by_entry.get(slug).copied().unwrap_or(0)) / total;
 
-            (share(owner) >= FOLDER_ALONE_SHARE && share(from) <= STRAY_SHARE).then(|| Move {
+            let plain = total >= f64::from(FOLDER_ALONE_LINES) && share(owner) >= FOLDER_ALONE_SHARE && share(from) <= STRAY_SHARE;
+
+            plain.then(|| Move {
                 source: source.to_string(),
                 path: path.to_string(),
                 units,
@@ -701,6 +706,25 @@ mod tests {
         let report = look(&state, Some(&refused), None, 1);
         assert!(report.moves.is_empty() && report.merges.is_empty());
         assert!(report.stopped.unwrap().contains("refused the key"));
+    }
+
+    #[test]
+    fn a_small_folder_proves_nothing_about_one_of_its_files() {
+        let mut state = State::new();
+        entry(&mut state, "orders");
+        entry(&mut state, "kitchen");
+        // Three small files of an API layer: orders' two outweigh kitchen's one nine to one.
+        add(
+            &mut state,
+            vec![
+                unit("web/api/orders.ts", "placeOrder", "orders", 60),
+                unit("web/api/endpoints.ts", "paths", "orders", 30),
+                unit("web/api/kitchen.ts", "bumpTicket", "kitchen", 9),
+                unit("web/pages/Kitchen.tsx", "KitchenPage", "kitchen", 300),
+            ],
+        );
+
+        assert!(look(&state, None, None, 1).moves.is_empty());
     }
 
     #[test]

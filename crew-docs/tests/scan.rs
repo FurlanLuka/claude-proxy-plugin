@@ -559,13 +559,15 @@ fn include_maps_only_the_chosen_files() {
 #[test]
 fn a_file_pulled_in_by_its_caller_goes_back_to_its_folders_entry_before_any_doc_is_written() {
     let fixture = Fixture::task_app();
+    // Large enough that the folder's shares mean something: the rule ignores a folder of a few lines.
+    let invoice = format!("function createInvoice() {{\n{}  db()\n}}\n", "  step()\n".repeat(420));
     crew_docs::git::test_support::init_repo(
         &fixture.repo("shop"),
         "main",
         &[
             ("routes.js", "app.post('/orders', placeOrder)\napp.post('/invoices', createInvoice)\n"),
             ("orders/place.js", "function placeOrder() {\n  checkStock()\n  reserve()\n  formatReceipt()\n}\n\nfunction checkStock() {\n  return db()\n}\n\nfunction reserve() {\n  return db()\n}\n"),
-            ("billing/invoice.js", "function createInvoice() {\n  step0()\n  step1()\n  step2()\n  step3()\n  step4()\n  step5()\n  step6()\n  step7()\n  step8()\n  step9()\n  step10()\n  step11()\n  step12()\n  step13()\n  step14()\n  step15()\n  step16()\n  step17()\n  step18()\n  step19()\n  step20()\n  step21()\n  step22()\n  step23()\n  step24()\n  step25()\n  step26()\n  step27()\n  step28()\n  step29()\n  db()\n}\n"),
+            ("billing/invoice.js", invoice.as_str()),
             // Only the orders feature calls it, so the call graph hands it to orders.
             ("billing/receipt.js", "function formatReceipt() {\n  return 'receipt'\n}\n"),
         ],
