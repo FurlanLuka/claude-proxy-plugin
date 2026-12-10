@@ -1,5 +1,5 @@
-//! Rough dollar estimates for the model calls a scan is about to make, and the gate that asks before
-//! spending them. Estimates lean high: a surprise should be a smaller bill, not a bigger one.
+//! Rough dollar estimates for the model calls a scan is about to make, and the gate that decides
+//! whether to spend them. Estimates lean high: a surprise should be a smaller bill, not a bigger one.
 
 use std::sync::Mutex;
 
@@ -7,6 +7,7 @@ use anyhow::{bail, Result};
 
 use crate::agents::{lead, writer};
 use crate::config::Models;
+use crate::map::model::State;
 
 /// Characters per token for code and JSON; on the low side, so token counts come out high.
 const CHARS_PER_TOKEN: f64 = 3.5;
@@ -19,6 +20,12 @@ const WRITER_OVERHEAD_TOKENS: f64 = 2_500.0;
 const WRITER_OUTPUT_TOKENS: f64 = 1_800.0;
 const OVERVIEW_INPUT_TOKENS: f64 = 8_000.0;
 const OVERVIEW_OUTPUT_TOKENS: f64 = 2_000.0;
+/// Area sorting reads every entry's name and plain sections and answers one line per entry.
+const TAXONOMY_BASE_TOKENS: f64 = 4_000.0;
+const TAXONOMY_INPUT_PER_ENTRY: f64 = 400.0;
+const TAXONOMY_OUTPUT_PER_ENTRY: f64 = 80.0;
+const AREA_INPUT_TOKENS: f64 = 6_000.0;
+const AREA_OUTPUT_TOKENS: f64 = 1_500.0;
 /// A retry resends the prompt with the errors; about one call in ten needs one.
 const RETRY_FACTOR: f64 = 1.1;
 /// A later estimate this far over what was approved still counts as approved.
@@ -37,7 +44,7 @@ pub fn price(model: &str) -> (f64, f64) {
     }
 }
 
-fn dollars(model: &str, input_tokens: f64, output_tokens: f64) -> f64 {
+pub fn dollars(model: &str, input_tokens: f64, output_tokens: f64) -> f64 {
     let (input, output) = price(model);
     (input_tokens * input + output_tokens * output) / 1_000_000.0
 }
@@ -69,34 +76,88 @@ pub fn overview_cost(models: &Models) -> f64 {
     dollars(&models.overview, OVERVIEW_INPUT_TOKENS, OVERVIEW_OUTPUT_TOKENS)
 }
 
-/// Asks before spending more than `free_below` dollars. Once a total is approved, later estimates that
-/// fit inside it pass without asking again.
+/// What a call with this usage cost.
+pub fn call_cost(model: &str, input_tokens: u64, output_tokens: u64) -> f64 {
+    dollars(model, input_tokens as f64, output_tokens as f64)
+}
+
+/// The writing after the docs: sorting `entries` into areas, `areas` pages, and the overview.
+pub fn tail_cost(models: &Models, entries: usize, areas: usize) -> f64 {
+    let entries = entries as f64;
+    let taxonomy = dollars(
+        &models.lead,
+        TAXONOMY_BASE_TOKENS + entries * TAXONOMY_INPUT_PER_ENTRY,
+        entries * TAXONOMY_OUTPUT_PER_ENTRY,
+    );
+    let pages = areas as f64 * dollars(&models.writer, AREA_INPUT_TOKENS, AREA_OUTPUT_TOKENS);
+
+    (taxonomy + pages) * RETRY_FACTOR + overview_cost(models)
+}
+
+/// A run would spend more than the month has left. Serve tells this apart from a failure: the map is
+/// fine, the run waits for next month or a higher limit.
+#[derive(Debug, Clone, PartialEq, thiserror::Error)]
+#[error("{what}: about ${estimate:.2} in model calls, ${left:.2} left of this month's ${limit:.2} budget")]
+pub struct SpendRefused {
+    pub what: String,
+    pub estimate: f64,
+    pub left: f64,
+    pub limit: f64,
+}
+
+enum Mode<'a> {
+    /// A person at a terminal approves anything above `free_below`; once a total is approved, later
+    /// estimates that fit inside it pass without asking again.
+    Ask { ask: &'a (dyn Fn(&str) -> bool + Sync), free_below: f64, approved: Mutex<f64> },
+    /// Nobody to ask: every step must fit in what the month has left, counting what this run already
+    /// spent. No slack and no free amount, so several small steps cannot add up past the limit.
+    Budget { limit: f64, month: String },
+}
+
+/// Decides before each paid step whether to spend its estimate.
 pub struct CostGate<'a> {
-    ask: &'a (dyn Fn(&str) -> bool + Sync),
-    free_below: f64,
-    approved: Mutex<f64>,
+    mode: Mode<'a>,
 }
 
 impl<'a> CostGate<'a> {
     pub fn new(free_below: f64, ask: &'a (dyn Fn(&str) -> bool + Sync)) -> Self {
-        Self { ask, free_below, approved: Mutex::new(0.0) }
+        Self { mode: Mode::Ask { ask, free_below, approved: Mutex::new(0.0) } }
     }
 
-    /// `Ok` to go ahead with spending about `dollars` on `what`; an error when the answer is no.
-    pub fn check(&self, what: &str, dollars: f64) -> Result<()> {
-        let mut approved = self.approved.lock().expect("cost gate lock");
+    /// `limit` dollars for `month` (`YYYY-MM`, UTC), as recorded in the state's spend.
+    pub fn budget(limit: f64, month: &str) -> Self {
+        Self { mode: Mode::Budget { limit, month: month.into() } }
+    }
 
-        if dollars < self.free_below || dollars <= *approved * APPROVAL_SLACK {
-            return Ok(());
-        }
+    /// `Ok` to go ahead with spending about `estimate` on `what`; an error when the answer is no. In
+    /// budget mode the error is a [`SpendRefused`].
+    pub fn check(&self, what: &str, estimate: f64, state: &State) -> Result<()> {
+        match &self.mode {
+            Mode::Ask { ask, free_below, approved } => {
+                let mut approved = approved.lock().expect("cost gate lock");
 
-        let question = format!("{what}: about ${dollars:.2} in model calls");
+                if estimate < *free_below || estimate <= *approved * APPROVAL_SLACK {
+                    return Ok(());
+                }
 
-        if (self.ask)(&question) {
-            *approved = approved.max(dollars);
-            Ok(())
-        } else {
-            bail!("stopped before spending anything more ({question})")
+                let question = format!("{what}: about ${estimate:.2} in model calls");
+
+                if ask(&question) {
+                    *approved = approved.max(estimate);
+                    Ok(())
+                } else {
+                    bail!("stopped before spending anything more ({question})")
+                }
+            }
+            Mode::Budget { limit, month } => {
+                let left = (limit - state.month_spend(month)).max(0.0);
+
+                if estimate <= left {
+                    return Ok(());
+                }
+
+                Err(SpendRefused { what: what.into(), estimate, left, limit: *limit }.into())
+            }
         }
     }
 }
@@ -112,6 +173,7 @@ mod tests {
         assert_eq!(price("claude-sonnet-5-5"), (2.0, 10.0));
         assert_eq!(price("claude-opus-5-5"), (4.0, 20.0));
         assert_eq!(price("some-new-model"), (4.0, 20.0));
+        assert!(call_cost("claude-opus-5-5", 1_000, 1_000) > call_cost("claude-haiku-5-5", 1_000, 1_000));
     }
 
     #[test]
@@ -143,15 +205,16 @@ mod tests {
             true
         };
         let gate = CostGate::new(1.0, &yes);
+        let state = State::new();
 
-        gate.check("cheap", 0.5).unwrap();
+        gate.check("cheap", 0.5, &state).unwrap();
         assert_eq!(asked.load(Ordering::SeqCst), 0);
 
-        gate.check("backfill", 20.0).unwrap();
-        gate.check("writing docs", 22.0).unwrap();
+        gate.check("backfill", 20.0, &state).unwrap();
+        gate.check("writing docs", 22.0, &state).unwrap();
         assert_eq!(asked.load(Ordering::SeqCst), 1);
 
-        gate.check("writing docs", 40.0).unwrap();
+        gate.check("writing docs", 40.0, &state).unwrap();
         assert_eq!(asked.load(Ordering::SeqCst), 2);
     }
 
@@ -160,8 +223,80 @@ mod tests {
         let no = |_: &str| false;
         let gate = CostGate::new(1.0, &no);
 
-        let error = gate.check("backend", 31.4).unwrap_err().to_string();
+        let error = gate.check("backend", 31.4, &State::new()).unwrap_err().to_string();
 
         assert!(error.contains("$31.40"), "{error}");
+    }
+
+    fn spent(month_day: &str, dollars: f64) -> State {
+        let mut state = State::new();
+        state.add_tokens(month_day, 1_000, 1_000, dollars);
+        state
+    }
+
+    #[test]
+    fn budget_lets_through_what_fits_in_the_month() {
+        let gate = CostGate::budget(10.0, "2026-12");
+        let state = spent("2026-12-03", 6.0);
+
+        gate.check("writing docs", 4.0, &state).unwrap();
+        assert!(gate.check("writing docs", 4.01, &state).is_err());
+    }
+
+    #[test]
+    fn budget_counts_only_its_own_month() {
+        let gate = CostGate::budget(10.0, "2027-01");
+        let state = spent("2026-12-31", 50.0);
+
+        gate.check("writing docs", 9.0, &state).unwrap();
+    }
+
+    #[test]
+    fn budget_refusal_says_what_is_needed_and_what_is_left() {
+        let gate = CostGate::budget(20.0, "2026-12");
+        let error = gate.check("backend", 45.0, &spent("2026-12-01", 5.0)).unwrap_err();
+        let refused = error.downcast_ref::<SpendRefused>().expect("a budget refusal");
+
+        assert_eq!(refused.estimate, 45.0);
+        assert_eq!(refused.left, 15.0);
+    }
+
+    #[test]
+    fn budget_has_no_slack_and_no_free_amount() {
+        // Ask mode would wave a second similar estimate through and never stop one under $1.
+        let gate = CostGate::budget(1.0, "2026-12");
+        let mut state = State::new();
+
+        gate.check("source one", 0.9, &state).unwrap();
+        state.add_tokens("2026-12-10", 0, 0, 0.9);
+
+        assert!(gate.check("source two", 0.9, &state).is_err());
+        assert!(gate.check("tiny", 0.2, &state).is_err());
+    }
+
+    #[test]
+    fn budget_stops_several_sources_at_the_limit() {
+        let gate = CostGate::budget(25.0, "2026-12");
+        let mut state = State::new();
+        let mut approved = 0;
+
+        for _ in 0..4 {
+            if gate.check("a source", 10.0, &state).is_ok() {
+                approved += 1;
+                state.add_tokens("2026-12-10", 0, 0, 10.0);
+            }
+        }
+
+        assert_eq!(approved, 2);
+        assert!(state.month_spend("2026-12") <= 25.0);
+    }
+
+    #[test]
+    fn tail_cost_grows_with_entries_and_areas() {
+        let models = Models::default();
+
+        assert!(tail_cost(&models, 100, 5) > tail_cost(&models, 10, 5));
+        assert!(tail_cost(&models, 10, 6) > tail_cost(&models, 10, 5));
+        assert!(tail_cost(&models, 0, 0) >= overview_cost(&models));
     }
 }

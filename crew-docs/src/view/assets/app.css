@@ -51,6 +51,8 @@ h3 { font-size: 13px; margin: 14px 0 6px; }
 .stats dd { margin: 0; font-size: 20px; font-variant-numeric: tabular-nums; }
 
 .message { color: var(--muted); margin: 6px 0 0; min-height: 1.4em; }
+.server { margin: 6px 0 0; }
+.server.warn { color: var(--red); }
 
 .legend { display: flex; gap: 18px; list-style: none; padding: 0; margin: 10px 0 0; color: var(--muted); font-size: 12px; flex-wrap: wrap; }
 .legend li { display: flex; align-items: center; gap: 6px; }

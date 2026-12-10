@@ -177,7 +177,7 @@ pub fn run_case(dir: &Path, llm: &dyn Llm, models: &Models) -> Result<(Vec<Check
         copy_tree(&fixtures.join(name), &repo)?;
         git(&repo, &["init", "-q", "-b", "main"])?;
         commit_all(&repo, "fixture")?;
-        sources.push(Source { name: name.clone(), path: repo, branch: "main".into(), include: Vec::new() });
+        sources.push(Source { name: name.clone(), path: repo, branch: "main".into(), include: Vec::new(), url: None });
     }
 
     let config = Config {
@@ -188,6 +188,7 @@ pub fn run_case(dir: &Path, llm: &dyn Llm, models: &Models) -> Result<(Vec<Check
         models: models.clone(),
         workers: 3,
         max_workers: 9,
+        server: Default::default(),
     };
     scan::run(&config, &ScanOptions { llm: Some(&recording), progress: &quiet, gate: None, part_chars: case.part_chars })?;
     let first = crate::map::store::load(&config.output)?.context("first scan saved no map")?;

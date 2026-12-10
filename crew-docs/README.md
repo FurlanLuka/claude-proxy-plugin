@@ -17,7 +17,7 @@ What it costs depends on how much code there is: in our runs, about $2 of model 
 
 With no config, it maps the git repo you're in, follows `main` (or `master`), and writes to `docs-map/` in that repo. The first run maps everything. Every later run catches up from the last commit it covered and rewrites only the docs whose code changed. Committing `docs-map/` is up to you. Its `.gitignore` keeps the log out.
 
-While a scan runs, it serves a live view at `http://127.0.0.1:4777/`: features above, systems below, each function a cell that turns from grey (not mapped) to orange (waiting to be written) to green (written for this exact code), or red (failed). It also shows what the workers are writing, the queue, coverage, and tokens spent today. Click a product area or an entry to read its doc in the page; each doc has its own link (`#entry/<slug>`, `#area/<slug>`). `crew-docs view` serves the same page for a finished map.
+While a scan runs, it serves a live view at `http://127.0.0.1:4777/`: features above, systems below, each function a cell that turns from grey (not mapped) to orange (waiting to be written) to green (written for this exact code), or red (failed). It also shows what the workers are writing, the queue, coverage, and tokens spent today. Click a product area or an entry to read its doc in the page; each doc has its own link (`#entry/<slug>`, `#area/<slug>`). `crew-docs view` serves the same page for a finished map, and an MCP endpoint at `/mcp` for agents (see "Search for agents").
 
 Other commands and flags:
 
@@ -27,6 +27,7 @@ Other commands and flags:
 - `crew-docs scan --yes` spends without asking. Without it, a run estimated above $1 prints the estimate and asks first, before any model call. With no terminal to ask in, it stops there. The estimate counts new docs and existing docs that will be rewritten because they gain code. It is an upper bound: the lead usually merges groups.
 - `crew-docs inspect` shows what the script alone found, for free: entry points, how much code they reach, what nothing reaches, and the links between sources with examples. `--unit <text>` shows one function's callers and callees. Use it to see why code went unmapped or why two repos did not connect.
 - `crew-docs eval` runs the prompt evals in `evals/` against the real model (see below).
+- `crew-docs serve` runs it as a server for a team (see "Run it as a server").
 
 Credentials come from `ANTHROPIC_API_KEY`, then `ANTHROPIC_AUTH_TOKEN`, then `ant auth print-credentials`.
 
@@ -67,6 +68,44 @@ A source's `include` globs limit it to matching files, the same as `--include` o
 
 Add `entry_points` when the coverage numbers show a large unclaimed cluster that your framework starts in a way the script doesn't recognise.
 
+## Run it as a server
+
+`crew-docs serve` keeps the docs current for a team without anyone running a scan. Start it in a folder that holds a `crew-docs.json` like this:
+
+```json
+{
+  "output": "map",
+  "sources": [
+    { "name": "backend", "url": "git@github.com:acme/backend.git", "branch": "main" },
+    { "name": "ios", "url": "git@github.com:acme/ios.git" }
+  ],
+  "server": {
+    "listen": "100.101.102.103:4777",
+    "hosts": ["docs-box.your-tailnet.ts.net"],
+    "check_minutes": 5,
+    "monthly_budget_dollars": 100
+  }
+}
+```
+
+- **Its own clones.** Every source needs a `url`. On start the server clones each one into `repos/<name>` next to the config (or the source's `path`), without checking files out. Every check fetches the branch and moves the clone's local branch to match the remote, force-pushes included. That is why it refuses a source with only a `path`: it never touches anyone's own checkout. If the config folder is itself in git, add `repos/` to its `.gitignore`.
+- **Credentials.** They come from git's own setup, never from the config: an SSH deploy key (`GIT_SSH_COMMAND="ssh -i /path/to/key -o BatchMode=yes"` or `core.sshCommand`), or a credential helper for https. A url with a password or token in it is refused. Git never prompts: an unknown SSH host key or a missing key fails the fetch instead of hanging. Clone, fetch and push are stopped after 5 minutes.
+- **Checks.** Every `check_minutes` (5 by default), the server fetches every source. It runs a catch-up scan when a branch moved since the commit the map covers. One run covers every commit that arrived since. It also runs when docs, areas or the overview are left to write, and then retries only while runs keep writing something, or once a day. A doc the model fails on every time is not paid for every five minutes. A run that fails is tried again after an hour, or as soon as new code arrives. A failed fetch or run is logged and shown on the page, and the server keeps going.
+- **Budget.** `monthly_budget_dollars` is required. Before each paid step, a run checks the step's estimate against what is left of the calendar month (UTC), counting what the run itself already spent. If it doesn't fit, the run stops before spending. The server pauses until the month turns, and the page says how much the next update needs and how much is left. A restart with a higher limit resumes sooner. Spend is priced from each call's tokens at list price. Days recorded by crew-docs versions before the budget existed count as $0.
+- **Commits.** After every check that changed the map, the server commits the whole output folder, docs and `state.json`, as `crew-docs`: "Update docs: backend@1a2b3c4, ios@5d6e7f8". If the folder is in no git repo, it becomes one. If it sits inside a bigger repo, only the map's files are committed. Work a killed run left uncommitted is saved at the next check. When the repo has an `origin` remote, the server pushes after committing and retries a failed push every check. The page shows how many commits are waiting. The docs and `state.json` lay out the code's structure, so keep that remote as private as the source repos.
+- **Network.** The server listens on exactly `listen` (`127.0.0.1:4777` by default) and fails to start if the port is taken. Agents keep this address. There are no logins: anyone who can reach the address can read the map. Bind it to the machine's Tailscale address, not `0.0.0.0` on a machine with a public interface. Requests must use the listen address or a name in `hosts` as their Host, and browser pages from other sites cannot post to it.
+- **Running it.** Run it under launchd or systemd, so it restarts with the machine. `ANTHROPIC_API_KEY` and `GIT_SSH_COMMAND`, if you use it, must be set in that service's environment: a service does not read your shell profile. The page shows the server's line above the map: repos watched, last check, spend this month, and any pause or failure. `crew-docs.log` in the output folder has every step.
+
+## Search for agents
+
+`crew-docs serve` and `crew-docs view` answer MCP at `/mcp`, over plain HTTP. To add it to Claude Code:
+
+```text
+claude mcp add --transport http crew-docs http://docs-box.your-tailnet.ts.net:4777/mcp
+```
+
+It has two tools. `search_docs` finds docs by words: in the title, in the plain summary, and in the body, including function names. It returns each match's path, kind, summary and a snippet. `read_doc` returns one doc: `overview.md`, or a path from a search. Search reads the Markdown on each request, and every search is logged with its query and result count.
+
 ## What ends up on disk
 
 - `areas/<slug>.md`: one page per product area, the product lines you would name when describing the whole product ("B2B / Organizations", "Subscriptions & billing"). Plain language for product people, with the area's entries listed under finer groups when it is large. After the docs are written, one call sorts the entries into areas and groups from their plain text; it runs again only when entries are added, removed or renamed. A page is rewritten only when its entries' plain text changes.
@@ -74,6 +113,7 @@ Add `entry_points` when the coverage numbers show a large unclaimed cluster that
 - `overview.md`: what the product is made of and how the parts connect. Agents should read this first. A line like this in your `CLAUDE.md` or `AGENTS.md` does it: "Before planning, read docs-map/overview.md: what exists, how it works, what to reuse."
 - `state.json`: claims, per-function fingerprints, coverage, token use and run progress. The live view reads this file.
 - `crew-docs.log`: structured JSON logs of every step and model call, without any credentials.
+- `state.json` also keeps tokens and dollars per day. Under `serve`, the folder is a git repo, or part of one, with a commit per update.
 
 ## How a scan works
 

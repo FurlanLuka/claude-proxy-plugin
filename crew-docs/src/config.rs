@@ -1,4 +1,6 @@
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
 use serde::Deserialize;
@@ -21,16 +23,28 @@ struct RawConfig {
     models: Option<RawModels>,
     workers: Option<usize>,
     max_workers: Option<usize>,
+    server: Option<RawServer>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct RawSource {
     name: Option<String>,
-    path: String,
+    path: Option<String>,
+    url: Option<String>,
     branch: Option<String>,
     #[serde(default)]
     include: Vec<String>,
+}
+
+#[derive(Debug, Clone, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct RawServer {
+    listen: Option<String>,
+    #[serde(default)]
+    hosts: Vec<String>,
+    check_minutes: Option<u64>,
+    monthly_budget_dollars: Option<f64>,
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -81,6 +95,39 @@ pub struct Source {
     /// When not empty, only files matching one of these globs are mapped: a way to try one module of a
     /// large repo first.
     pub include: Vec<String>,
+    /// Where `serve` clones and fetches from. `None` for a checkout someone else keeps current.
+    pub url: Option<String>,
+}
+
+/// How `crew-docs serve` runs. Only `serve` reads it; the other commands ignore it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ServerConfig {
+    /// Address the view and the MCP endpoint listen on, exactly: agents keep this URL.
+    pub listen: SocketAddr,
+    /// Host names the view answers to besides `listen` (a tailnet name), with or without the port.
+    pub hosts: Vec<String>,
+    pub check_every: Duration,
+    /// Dollars a calendar month (UTC) may spend on model calls. Required by `serve`.
+    pub monthly_budget: Option<f64>,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            listen: SocketAddr::from(([127, 0, 0, 1], DEFAULT_PORT)),
+            hosts: Vec::new(),
+            check_every: Duration::from_secs(DEFAULT_CHECK_MINUTES * 60),
+            monthly_budget: None,
+        }
+    }
+}
+
+/// A source `serve` must clone before the config can be loaded in full.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CloneTarget {
+    pub name: String,
+    pub url: String,
+    pub path: PathBuf,
 }
 
 #[derive(Debug, Clone)]
@@ -94,7 +141,13 @@ pub struct Config {
     pub workers: usize,
     /// How far doc writing may climb above that while the service does not push back.
     pub max_workers: usize,
+    pub server: ServerConfig,
 }
+
+pub const DEFAULT_PORT: u16 = 4777;
+pub const DEFAULT_CHECK_MINUTES: u64 = 5;
+/// Clones for sources given only a `url` go here, next to the config.
+pub const CLONES_FOLDER: &str = "repos";
 
 /// Model calls that run side by side when the config does not say. Calls wait on the model, not on
 /// this machine; a rate limit is retried with a pause.
@@ -105,24 +158,140 @@ pub const MAX_WORKERS: usize = 32;
 /// Loads `explicit` if given, else `crew-docs.json` in `cwd`, else the zero-setup default: the git repo
 /// at `cwd` following `main` (or `master`), writing into `<repo>/docs-map`.
 pub fn load(cwd: &Path, explicit: Option<&Path>) -> Result<Config> {
+    match read_raw(cwd, explicit)? {
+        Some((raw, base)) => from_raw(raw, &base),
+        None => zero_setup(cwd),
+    }
+}
+
+/// The sources with a `url`, and where each is cloned. Read before [`load`], which needs the clones to
+/// exist.
+pub fn clone_targets(cwd: &Path, explicit: Option<&Path>) -> Result<Vec<CloneTarget>> {
+    let Some((raw, base)) = read_raw(cwd, explicit)? else { return Ok(Vec::new()) };
+    let mut targets = Vec::new();
+
+    for source in &raw.sources {
+        let Some(url) = &source.url else { continue };
+        check_url(url)?;
+
+        targets.push(CloneTarget { name: source_name(source, None), url: url.clone(), path: source_path(source, &base)? });
+    }
+
+    Ok(targets)
+}
+
+/// What `serve` needs beyond a scan: a budget, and a url for every source, because it moves the local
+/// branch of each clone to the remote's and must never do that to someone's own checkout.
+pub fn check_serve(config: &Config) -> Result<f64> {
+    if let Some(source) = config.sources.iter().find(|s| s.url.is_none()) {
+        bail!(
+            "source {} has no \"url\": serve keeps its own clones and fetches them, so give every source the repo's url",
+            source.name
+        );
+    }
+
+    match config.server.monthly_budget {
+        Some(budget) => Ok(budget),
+        None => bail!("serve spends without anyone watching: set \"server\": {{ \"monthly_budget_dollars\": … }} in {CONFIG_FILE}"),
+    }
+}
+
+fn read_raw(cwd: &Path, explicit: Option<&Path>) -> Result<Option<(RawConfig, PathBuf)>> {
     let candidate = explicit
         .map(Path::to_path_buf)
         .unwrap_or_else(|| cwd.join(CONFIG_FILE));
 
-    if explicit.is_some() || candidate.exists() {
-        let text = std::fs::read_to_string(&candidate)
-            .with_context(|| format!("reading config {}", candidate.display()))?;
-        let raw: RawConfig = serde_json::from_str(&text)
-            .with_context(|| format!("parsing config {}", candidate.display()))?;
-        let base = candidate
-            .parent()
-            .map(Path::to_path_buf)
-            .unwrap_or_else(|| cwd.to_path_buf());
-
-        return from_raw(raw, &base);
+    if explicit.is_none() && !candidate.exists() {
+        return Ok(None);
     }
 
-    zero_setup(cwd)
+    let text = std::fs::read_to_string(&candidate)
+        .with_context(|| format!("reading config {}", candidate.display()))?;
+    let raw: RawConfig = serde_json::from_str(&text)
+        .with_context(|| format!("parsing config {}", candidate.display()))?;
+    let base = candidate
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| cwd.to_path_buf());
+
+    Ok(Some((raw, base)))
+}
+
+/// A configured name, else the folder's or the repo's own name.
+fn source_name(raw: &RawSource, root: Option<&Path>) -> String {
+    if let Some(name) = &raw.name {
+        return name.clone();
+    }
+
+    let from_root = root.and_then(|r| r.file_name()).map(|n| n.to_string_lossy().into_owned());
+    let from_url = raw.url.as_deref().and_then(|url| {
+        url.trim_end_matches('/')
+            .rsplit(['/', ':'])
+            .next()
+            .map(|last| last.trim_end_matches(".git").to_string())
+            .filter(|n| !n.is_empty())
+    });
+
+    from_root.or(from_url).unwrap_or_else(|| "source".into())
+}
+
+fn source_path(raw: &RawSource, base: &Path) -> Result<PathBuf> {
+    match (&raw.path, &raw.url) {
+        (Some(path), _) => Ok(base.join(path)),
+        (None, Some(_)) => Ok(base.join(CLONES_FOLDER).join(crate::util::slugify(&source_name(raw, None)))),
+        (None, None) => bail!("a source needs a \"path\" or a \"url\""),
+    }
+}
+
+/// A url is handed to git and can end up in an error message, a log or the status page, so it may not
+/// carry a password or token. Credentials come from git's own setup: an SSH key or a credential helper.
+fn check_url(url: &str) -> Result<()> {
+    if url.starts_with('-') || url.chars().any(char::is_whitespace) {
+        bail!("source url {url:?} is not a repo url");
+    }
+
+    if let Some((scheme, rest)) = url.split_once("://") {
+        let authority = rest.split('/').next().unwrap_or("");
+
+        if let Some((user, _)) = authority.rsplit_once('@') {
+            if user.contains(':') || scheme.starts_with("http") {
+                bail!("source url for {} carries credentials; use an SSH deploy key or a git credential helper instead", authority.rsplit('@').next().unwrap_or(""));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn server_from_raw(raw: Option<RawServer>) -> Result<ServerConfig> {
+    let raw = raw.unwrap_or_default();
+    let defaults = ServerConfig::default();
+    let listen = match raw.listen {
+        Some(text) => text.parse().with_context(|| format!("server.listen {text:?} is not an address like 100.64.0.1:4777"))?,
+        None => defaults.listen,
+    };
+    let minutes = raw.check_minutes.unwrap_or(DEFAULT_CHECK_MINUTES);
+
+    if !(1..=1440).contains(&minutes) {
+        bail!("server.check_minutes must be between 1 and 1440, got {minutes}");
+    }
+
+    if let Some(budget) = raw.monthly_budget_dollars {
+        if !budget.is_finite() || budget <= 0.0 {
+            bail!("server.monthly_budget_dollars must be above 0, got {budget}");
+        }
+    }
+
+    if let Some(host) = raw.hosts.iter().find(|h| h.is_empty() || h.contains(['/', ' ', '@'])) {
+        bail!("server.hosts entry {host:?} is not a host name");
+    }
+
+    Ok(ServerConfig {
+        listen,
+        hosts: raw.hosts,
+        check_every: Duration::from_secs(minutes * 60),
+        monthly_budget: raw.monthly_budget_dollars,
+    })
 }
 
 fn zero_setup(cwd: &Path) -> Result<Config> {
@@ -137,7 +306,8 @@ fn zero_setup(cwd: &Path) -> Result<Config> {
         RawConfig {
             sources: vec![RawSource {
                 name: None,
-                path: root.to_string_lossy().into_owned(),
+                path: Some(root.to_string_lossy().into_owned()),
+                url: None,
                 branch: None,
                 include: Vec::new(),
             }],
@@ -156,14 +326,19 @@ fn from_raw(raw: RawConfig, base: &Path) -> Result<Config> {
     let mut sources = Vec::new();
 
     for raw_source in raw.sources {
-        let path = base.join(&raw_source.path);
-        let root = git::repo_root(&path)
-            .with_context(|| format!("source {} is not a git repo", path.display()))?;
-        let name = raw_source.name.unwrap_or_else(|| {
-            root.file_name()
-                .map(|n| n.to_string_lossy().into_owned())
-                .unwrap_or_else(|| "source".into())
-        });
+        if let Some(url) = &raw_source.url {
+            check_url(url)?;
+        }
+
+        let path = source_path(&raw_source, base)?;
+        let root = match git::repo_root(&path) {
+            Ok(root) => root,
+            Err(_) if raw_source.url.is_some() => {
+                bail!("source {} is not cloned yet: crew-docs serve clones it on start", path.display())
+            }
+            Err(e) => return Err(e).with_context(|| format!("source {} is not a git repo", path.display())),
+        };
+        let name = source_name(&raw_source, raw_source.path.as_ref().map(|_| root.as_path()));
         let branch = match raw_source.branch {
             Some(branch) => branch,
             None => git::default_branch(&root)?,
@@ -177,6 +352,10 @@ fn from_raw(raw: RawConfig, base: &Path) -> Result<Config> {
             bail!("source name {name} may not contain ':' or '#'");
         }
 
+        if branch.starts_with('-') || branch.chars().any(|c| c.is_whitespace() || c == ':') {
+            bail!("branch {branch:?} of source {name} is not a branch name");
+        }
+
         for pattern in &raw_source.include {
             globset::Glob::new(pattern).with_context(|| format!("bad include glob {pattern:?} in source {name}"))?;
         }
@@ -186,6 +365,7 @@ fn from_raw(raw: RawConfig, base: &Path) -> Result<Config> {
             path: root,
             branch,
             include: raw_source.include,
+            url: raw_source.url,
         });
     }
 
@@ -234,6 +414,7 @@ fn from_raw(raw: RawConfig, base: &Path) -> Result<Config> {
         },
         workers,
         max_workers,
+        server: server_from_raw(raw.server)?,
     })
 }
 
@@ -301,5 +482,85 @@ mod tests {
         .unwrap();
 
         assert!(load(dir.path(), None).is_err());
+    }
+
+    fn write_config(dir: &Path, json: &str) {
+        std::fs::write(dir.join(CONFIG_FILE), json).unwrap();
+    }
+
+    #[test]
+    fn a_url_source_is_cloned_into_repos_named_after_the_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), r#"{"sources": [{"url": "git@github.com:acme/billing-api.git"}, {"url": "https://github.com/acme/ios", "name": "app"}]}"#);
+
+        let targets = clone_targets(dir.path(), None).unwrap();
+
+        assert_eq!(targets[0].name, "billing-api");
+        assert_eq!(targets[0].path, dir.path().join("repos/billing-api"));
+        assert_eq!(targets[1].path, dir.path().join("repos/app"));
+    }
+
+    #[test]
+    fn a_url_source_loads_once_its_clone_exists() {
+        let dir = tempfile::tempdir().unwrap();
+        write_config(dir.path(), r#"{"sources": [{"url": "git@github.com:acme/api.git"}], "server": {"monthly_budget_dollars": 50}}"#);
+
+        let error = load(dir.path(), None).unwrap_err();
+        assert!(format!("{error:#}").contains("not cloned yet"), "{error:#}");
+
+        init_repo(&dir.path().join("repos/api"), "main", &[("a.py", "x = 1\n")]);
+        let config = load(dir.path(), None).unwrap();
+
+        assert_eq!(config.sources[0].name, "api");
+        assert_eq!(config.sources[0].url.as_deref(), Some("git@github.com:acme/api.git"));
+        assert_eq!(check_serve(&config).unwrap(), 50.0);
+    }
+
+    #[test]
+    fn urls_with_credentials_are_refused() {
+        for url in ["https://x-access-token:ghp_abc@github.com/acme/api.git", "https://ghp_abc@github.com/acme/api.git", "ssh://git:secret@host/repo.git", "--upload-pack=touch"] {
+            let dir = tempfile::tempdir().unwrap();
+            write_config(dir.path(), &format!(r#"{{"sources": [{{"url": "{url}"}}]}}"#));
+
+            assert!(clone_targets(dir.path(), None).is_err(), "{url}");
+        }
+
+        for url in ["git@github.com:acme/api.git", "ssh://git@host/repo.git", "https://github.com/acme/api.git"] {
+            assert!(check_url(url).is_ok(), "{url}");
+        }
+    }
+
+    #[test]
+    fn serve_needs_a_budget_and_urls() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(&dir.path().join("api"), "main", &[("a.py", "x = 1\n")]);
+        write_config(dir.path(), r#"{"sources": [{"path": "api"}], "server": {"monthly_budget_dollars": 10}}"#);
+        let error = check_serve(&load(dir.path(), None).unwrap()).unwrap_err().to_string();
+        assert!(error.contains("no \"url\""), "{error}");
+
+        write_config(dir.path(), r#"{"sources": [{"path": "api", "url": "git@host:acme/api.git"}]}"#);
+        let error = check_serve(&load(dir.path(), None).unwrap()).unwrap_err().to_string();
+        assert!(error.contains("monthly_budget_dollars"), "{error}");
+    }
+
+    #[test]
+    fn server_settings_are_read_and_checked() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(&dir.path().join("api"), "main", &[("a.py", "x = 1\n")]);
+        write_config(
+            dir.path(),
+            r#"{"sources": [{"path": "api"}], "server": {"listen": "100.64.0.7:4800", "hosts": ["docs.tail.ts.net"], "check_minutes": 2}}"#,
+        );
+
+        let server = load(dir.path(), None).unwrap().server;
+
+        assert_eq!(server.listen.to_string(), "100.64.0.7:4800");
+        assert_eq!(server.hosts, vec!["docs.tail.ts.net"]);
+        assert_eq!(server.check_every, Duration::from_secs(120));
+
+        for bad in [r#"{"listen": "nowhere"}"#, r#"{"check_minutes": 0}"#, r#"{"monthly_budget_dollars": -1}"#, r#"{"hosts": ["a b"]}"#] {
+            write_config(dir.path(), &format!(r#"{{"sources": [{{"path": "api"}}], "server": {bad}}}"#));
+            assert!(load(dir.path(), None).is_err(), "{bad}");
+        }
     }
 }

@@ -130,7 +130,7 @@ mod tests {
     fn state_round_trips_and_rejects_other_versions() {
         let dir = tempfile::tempdir().unwrap();
         let mut state = State::new();
-        state.add_tokens("2026-12-08", 10, 5);
+        state.add_tokens("2026-12-08", 10, 5, 0.01);
 
         save_state(dir.path(), &state).unwrap();
         let loaded = load(dir.path()).unwrap().unwrap();

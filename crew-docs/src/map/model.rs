@@ -216,11 +216,14 @@ pub struct UnclaimedUnit {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq)]
 pub struct TokenDay {
     pub input: u64,
     pub output: u64,
     pub calls: u64,
+    /// What the day's calls cost at list price. Days recorded before spend was tracked read as 0.
+    #[serde(default)]
+    pub dollars: f64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
@@ -396,11 +399,42 @@ impl State {
         self.needs_write(slug) && self.entries.get(slug).is_some_and(|e| !e.provisional)
     }
 
-    pub fn add_tokens(&mut self, day: &str, input: u64, output: u64) {
+    pub fn add_tokens(&mut self, day: &str, input: u64, output: u64, dollars: f64) {
+        self.add_calls(day, input, output, dollars, 1);
+    }
+
+    pub fn add_calls(&mut self, day: &str, input: u64, output: u64, dollars: f64, calls: u64) {
         let entry = self.tokens.entry(day.to_string()).or_default();
         entry.input += input;
         entry.output += output;
-        entry.calls += 1;
+        entry.dollars += dollars;
+        entry.calls += calls;
+    }
+
+    /// Dollars spent in one month, `YYYY-MM`.
+    pub fn month_spend(&self, month: &str) -> f64 {
+        self.tokens
+            .iter()
+            .filter(|(day, _)| day.get(..7) == Some(month))
+            .map(|(_, day)| day.dollars)
+            .sum()
+    }
+
+    /// Whether the next run with a model has something to write even when no code changed: a doc
+    /// pending or failed, boundaries left as the script's draft, or the areas or overview behind.
+    pub fn has_unwritten_work(&self) -> bool {
+        self.entries.keys().any(|slug| self.ready_to_write(slug))
+            || self.sources.iter().any(|s| s.lead_pending)
+            || self.has_unwritten_tail()
+    }
+
+    /// The writing that follows the docs: sorting entries into areas, area pages and the overview.
+    pub fn has_unwritten_tail(&self) -> bool {
+        if self.entries.is_empty() {
+            return false;
+        }
+
+        self.needs_taxonomy() || !self.areas_needing_write().is_empty() || self.overview_stale || self.overview.is_none()
     }
 }
 
@@ -465,5 +499,79 @@ mod tests {
 
         state.entries.get_mut("a").unwrap().format = DOC_FORMAT - 1;
         assert!(state.needs_write("a"));
+    }
+
+    /// One written entry in one written area, with taxonomy and overview current: nothing to do.
+    fn settled() -> State {
+        let mut state = State::new();
+        state.sources.push(SourceState { name: "s".into(), branch: "main".into(), last_commit: None, lead_pending: false });
+        state.entries.insert(
+            "a".into(),
+            Entry {
+                slug: "a".into(),
+                name: "A".into(),
+                doc: DocStatus::Written,
+                format: DOC_FORMAT,
+                area: Some("Tasks".into()),
+                what_it_does: Some("Does a.".into()),
+                ..Entry::default()
+            },
+        );
+        state.units.insert("u".into(), unit("u", Some("a"), "1", Some("1")));
+        state.sync_areas();
+        let hash = state.area_input_hash("tasks");
+        let area = state.areas.get_mut("tasks").unwrap();
+        area.doc = DocStatus::Written;
+        area.written_from = Some(hash);
+        state.taxonomy_from = Some(state.taxonomy_input_hash());
+        state.overview = Some(Overview::default());
+        state
+    }
+
+    #[test]
+    fn a_settled_map_has_no_unwritten_work() {
+        assert!(!settled().has_unwritten_work());
+        assert!(!State::new().has_unwritten_work(), "an empty map has nothing to write yet");
+    }
+
+    #[test]
+    fn each_kind_of_leftover_counts_as_unwritten_work() {
+        type Change = fn(&mut State);
+        let changes: [(&str, Change); 7] = [
+            ("failed doc", |s| s.entries.get_mut("a").unwrap().doc = DocStatus::Failed),
+            ("changed code", |s| s.units.get_mut("u").unwrap().fingerprint = "2".into()),
+            ("draft boundaries", |s| s.sources[0].lead_pending = true),
+            ("stale overview", |s| s.overview_stale = true),
+            ("no overview", |s| s.overview = None),
+            ("area page behind", |s| s.areas.get_mut("tasks").unwrap().written_from = None),
+            ("entries changed since sorting", |s| s.taxonomy_from = Some("old".into())),
+        ];
+
+        for (what, change) in changes {
+            let mut state = settled();
+            change(&mut state);
+
+            assert!(state.has_unwritten_work(), "{what}");
+        }
+    }
+
+    #[test]
+    fn spend_is_priced_per_call_and_summed_per_month() {
+        let mut state = State::new();
+        state.add_tokens("2026-11-30", 1_000, 100, 0.5);
+        state.add_tokens("2026-12-01", 1_000, 100, 1.25);
+        state.add_calls("2026-12-09", 2_000, 200, 0.25, 3);
+
+        assert_eq!(state.month_spend("2026-12"), 1.5);
+        assert_eq!(state.month_spend("2026-11"), 0.5);
+        assert_eq!(state.tokens["2026-12-09"].calls, 3);
+    }
+
+    #[test]
+    fn days_recorded_before_spend_was_tracked_still_load() {
+        let day: TokenDay = serde_json::from_str(r#"{"input": 10, "output": 5, "calls": 1}"#).unwrap();
+
+        assert_eq!(day.dollars, 0.0);
+        assert_eq!(day.calls, 1);
     }
 }

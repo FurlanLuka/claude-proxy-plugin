@@ -39,6 +39,7 @@ pub struct ScanSummary {
     pub calls: u64,
     pub input_tokens: u64,
     pub output_tokens: u64,
+    pub dollars: f64,
     pub coverage_percent: f64,
 }
 
@@ -86,6 +87,7 @@ pub fn run(config: &Config, options: &ScanOptions) -> Result<ScanSummary> {
         calls: after.calls - before.calls,
         input_tokens: after.input - before.input,
         output_tokens: after.output - before.output,
+        dollars: after.dollars - before.dollars,
         coverage_percent: state.coverage.percent,
     })
 }
@@ -96,6 +98,7 @@ fn token_totals(state: &State) -> TokenDay {
         input: sum.input + day.input,
         output: sum.output + day.output,
         calls: sum.calls + day.calls,
+        dollars: sum.dollars + day.dollars,
     })
 }
 
@@ -148,19 +151,25 @@ fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Resul
     Ok(outcome)
 }
 
-/// Asks before writing docs whose cost was not already approved with the boundaries.
+/// Asks before writing docs whose cost was not already approved with the boundaries, and before the
+/// writing that follows them (areas, overview), which runs even when no doc is pending.
 fn check_write_cost(state: &State, config: &Config, options: &ScanOptions) -> Result<()> {
     let Some(gate) = options.gate else { return Ok(()) };
     let pending: Vec<&String> = state.entries.keys().filter(|slug| state.ready_to_write(slug)).collect();
 
-    if pending.is_empty() {
+    if pending.is_empty() && !state.has_unwritten_tail() {
         return Ok(());
     }
 
     let lines = pending.iter().map(|slug| state.units_of(slug).map(|u| u64::from(u.lines)).sum::<u64>());
-    let dollars = cost::writer_cost(&config.models, lines) + cost::overview_cost(&config.models);
+    let areas = state.areas.len().max(1);
+    let dollars = cost::writer_cost(&config.models, lines) + cost::tail_cost(&config.models, state.entries.len(), areas);
+    let what = match pending.len() {
+        0 => "updating product areas and the overview".to_string(),
+        n => format!("writing {n} docs"),
+    };
 
-    gate.check(&format!("writing {} docs", pending.len()), dollars)
+    gate.check(&what, dollars, state)
 }
 
 
@@ -341,7 +350,7 @@ fn match_renames(state: &mut State, llm: &dyn Llm, config: &Config, snapshot: &S
 
         match llm.call(&request) {
             Ok(response) => {
-                state.add_tokens(&today(), response.usage.input, response.usage.output);
+                state.add_tokens(&today(), response.usage.input, response.usage.output, cost::call_cost(&request.model, response.usage.input, response.usage.output));
 
                 match rename::parse(response.value, &case) {
                     Ok(pairs) => {
@@ -485,6 +494,7 @@ fn check_lead_cost(
     gate.check(
         &format!("{source}: placing {} groups, writing up to {} docs{rewriting}", open.len(), docs.len()),
         dollars,
+        state,
     )
 }
 

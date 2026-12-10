@@ -14,9 +14,10 @@ use crew_docs::pipeline::cost::CostGate;
 use crew_docs::pipeline::inspect;
 use crew_docs::pipeline::run::ScanOptions;
 use crew_docs::pipeline::scan;
+use crew_docs::serve::run::{self as serve, Server};
 use crew_docs::view::server::View;
 
-const DEFAULT_PORT: u16 = 4777;
+use crew_docs::config::DEFAULT_PORT;
 /// Runs estimated below this spend without asking.
 const ASK_ABOVE_DOLLARS: f64 = 1.0;
 
@@ -65,7 +66,14 @@ enum Command {
         #[arg(long)]
         unit: Option<String>,
     },
-    /// Serve the view of an existing map.
+    /// Run as a server for a team: keep its own clones of the sources, check them every few minutes,
+    /// update the docs when a branch moves, commit (and push) the map, and serve the view and an MCP
+    /// endpoint for agents. Needs a url for every source and server.monthly_budget_dollars.
+    Serve {
+        #[arg(long)]
+        config: Option<PathBuf>,
+    },
+    /// Serve the view of an existing map, and its MCP endpoint at /mcp.
     View {
         #[arg(long)]
         config: Option<PathBuf>,
@@ -177,6 +185,22 @@ fn run(cli: Cli) -> Result<bool> {
 
             print!("{}", inspect::run(&config, unit.as_deref())?);
             Ok(true)
+        }
+        Command::Serve { config } => {
+            let (config, budget) = serve::prepare(&cwd, config.as_deref())?;
+            let client = Client::from_env()?;
+            logging::init(&config.output)?;
+            let mut server = Server::new(config.clone(), budget, &client);
+            let view = View::serve(config.output.clone(), config.server.listen, &config.server.hosts, server.status())?;
+
+            eprintln!(
+                "serving {} (agents: {}mcp), checking {} sources every {} min, budget ${budget:.2} a month (UTC)",
+                view.url(),
+                view.url(),
+                config.sources.len(),
+                config.server.check_every.as_secs() / 60
+            );
+            server.run_forever()
         }
         Command::View { config, port } => {
             let config = config::load(&cwd, config.as_deref())?;

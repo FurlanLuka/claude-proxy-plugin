@@ -84,3 +84,35 @@ fn outside_a_repo_without_config_it_says_so() {
     assert_eq!(output.status.code(), Some(2));
     assert!(stderr(&output).contains("not inside a git repo"));
 }
+
+#[test]
+fn serve_refuses_a_source_without_a_url() {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(&dir.path().join("api"), "main", TASK_APP);
+    std::fs::write(
+        dir.path().join("crew-docs.json"),
+        r#"{ "sources": [{ "path": "api" }], "server": { "monthly_budget_dollars": 10 } }"#,
+    )
+    .unwrap();
+
+    let output = crew_docs(dir.path(), &["serve"]);
+
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("has no \"url\""), "{}", stderr(&output));
+}
+
+#[test]
+fn serve_refuses_to_run_without_a_budget() {
+    let dir = tempfile::tempdir().unwrap();
+    init_repo(&dir.path().join("work"), "main", TASK_APP);
+    std::fs::write(
+        dir.path().join("crew-docs.json"),
+        format!(r#"{{ "sources": [{{ "url": "{}" }}] }}"#, dir.path().join("work").display()),
+    )
+    .unwrap();
+
+    let output = crew_docs(dir.path(), &["serve"]);
+
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("monthly_budget_dollars"), "{}", stderr(&output));
+}

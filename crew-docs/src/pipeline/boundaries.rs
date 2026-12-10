@@ -12,6 +12,7 @@ use crate::agents::reconcile;
 use crate::config::Config;
 use crate::map::decisions::{self, CandidateInfo};
 use crate::map::model::State;
+use crate::pipeline::cost;
 use crate::pipeline::run::{set_phase, ScanOptions};
 use crate::util::today;
 
@@ -63,7 +64,7 @@ pub fn decide(
         };
 
         for (chunk, answer) in batch.iter().zip(answers) {
-            state.add_tokens(&today(), answer.input, answer.output);
+            state.add_tokens(&today(), answer.input, answer.output, cost::call_cost(&config.models.lead, answer.input, answer.output));
 
             match answer.decision.and_then(|decision| {
                 decisions::settle(&decision, chunk, state, &created)
@@ -119,7 +120,7 @@ fn reconcile(
     };
 
     match llm.call(&request).map_err(anyhow::Error::from).and_then(|response| {
-        state.add_tokens(&today(), response.usage.input, response.usage.output);
+        state.add_tokens(&today(), response.usage.input, response.usage.output, cost::call_cost(&request.model, response.usage.input, response.usage.output));
         reconcile::parse(response.value).map_err(|e| anyhow::anyhow!(e))
     }) {
         Ok(decided) => {
@@ -293,6 +294,7 @@ mod tests {
             models: Models::default(),
             workers: 1,
             max_workers: 1,
+            server: Default::default(),
         };
 
         ask_lead(&State::new(), &[], llm, &config, "api", &chunk())

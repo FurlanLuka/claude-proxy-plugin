@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context, Result};
 use tracing::{debug, info};
@@ -214,6 +215,159 @@ pub fn last_change_dates(root: &Path, commit: &str) -> Result<HashMap<String, St
     }
 
     Ok(dates)
+}
+
+// Remotes and commits: what `serve` needs to keep its own clones current and to commit the map.
+
+/// How long one clone, fetch or push may take before it is stopped.
+pub const NETWORK_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Who the map's commits are made as: the server, not whoever set up the machine.
+const COMMIT_IDENTITY: [&str; 6] = ["-c", "user.name=crew-docs", "-c", "user.email=crew-docs@localhost", "-c", "commit.gpgsign=false"];
+
+/// A git call that talks to a remote. It never prompts, because a server has nobody to answer, and it
+/// is stopped after `timeout`, so one hung connection cannot stall every later check.
+fn git_remote(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
+    debug!(dir = %dir.display(), ?args, "git (remote)");
+    let mut command = Command::new("git");
+    command
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+
+    // SSH asks on the terminal for an unknown host or a key passphrase; batch mode fails instead. A
+    // command the operator set (a deploy key) is left alone.
+    if std::env::var_os("GIT_SSH_COMMAND").is_none() && git(dir, &["config", "--get", "core.sshCommand"]).is_err() {
+        command.env("GIT_SSH_COMMAND", "ssh -o BatchMode=yes");
+    }
+
+    let mut child = command.spawn().with_context(|| format!("running git {}", args.join(" ")))?;
+    let mut stdout = child.stdout.take().context("git stdout")?;
+    let mut stderr = child.stderr.take().context("git stderr")?;
+    let out = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stdout.read_to_string(&mut text);
+        text
+    });
+    let err = std::thread::spawn(move || {
+        let mut text = String::new();
+        let _ = stderr.read_to_string(&mut text);
+        text
+    });
+    let deadline = Instant::now() + timeout;
+
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            bail!("git {} in {} took longer than {}s and was stopped", args.join(" "), dir.display(), timeout.as_secs());
+        }
+
+        std::thread::sleep(Duration::from_millis(50));
+    };
+    let out = out.join().unwrap_or_default();
+    let err = err.join().unwrap_or_default();
+
+    if !status.success() {
+        bail!("git {} failed in {}: {}", args.join(" "), dir.display(), err.trim());
+    }
+
+    Ok(out)
+}
+
+/// Clones `url` into `path` without checking files out: the scan reads commits, never the work tree.
+pub fn clone(url: &str, path: &Path, timeout: Duration) -> Result<()> {
+    let parent = path.parent().context("clone path has no parent folder")?;
+    std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
+    let target = path.to_string_lossy();
+
+    git_remote(parent, &["clone", "--quiet", "--no-checkout", "--", url, &target], timeout)?;
+    info!(path = %path.display(), "cloned");
+
+    Ok(())
+}
+
+/// Fetches `branch` from origin and points the local branch at it, so a scan, which reads the local
+/// branch, sees what the remote has. A force-pushed branch is followed. Only for clones the server
+/// owns: it moves the local branch whatever was on it.
+pub fn fetch_branch(root: &Path, branch: &str, timeout: Duration) -> Result<String> {
+    let remote_ref = format!("refs/remotes/origin/{branch}");
+
+    git_remote(root, &["fetch", "--quiet", "origin", &format!("+refs/heads/{branch}:{remote_ref}")], timeout)?;
+    git(root, &["update-ref", &format!("refs/heads/{branch}"), &remote_ref])?;
+
+    let commit = git(root, &["rev-parse", "--verify", &format!("{remote_ref}^{{commit}}")])?;
+
+    Ok(commit.trim().to_string())
+}
+
+/// Makes `dir` a repo of its own.
+pub fn init(dir: &Path) -> Result<()> {
+    std::fs::create_dir_all(dir).with_context(|| format!("creating {}", dir.display()))?;
+    git(dir, &["init", "--quiet"])?;
+    info!(dir = %dir.display(), "started a git repo for the map");
+
+    Ok(())
+}
+
+/// Whether anything under `path` (relative to `root`) differs from the last commit, new files included.
+pub fn has_changes(root: &Path, path: &str) -> Result<bool> {
+    let out = git(root, &["status", "--porcelain", "--untracked-files=all", "--", path])?;
+
+    Ok(!out.trim().is_empty())
+}
+
+/// Commits everything under `path` and nothing else, so a map inside a bigger repo never takes along
+/// someone's other changes.
+pub fn commit_path(root: &Path, path: &str, message: &str) -> Result<()> {
+    git(root, &["add", "--all", "--", path])?;
+
+    let mut args: Vec<&str> = COMMIT_IDENTITY.to_vec();
+    args.extend(["commit", "--quiet", "-m", message, "--", path]);
+    git(root, &args)?;
+
+    Ok(())
+}
+
+pub fn current_branch(root: &Path) -> Result<String> {
+    Ok(git(root, &["symbolic-ref", "--short", "HEAD"])?.trim().to_string())
+}
+
+pub fn has_remote(root: &Path, name: &str) -> bool {
+    git(root, &["remote"]).is_ok_and(|out| out.lines().any(|line| line.trim() == name))
+}
+
+/// Commits on the current branch that origin does not have yet, as far as this clone last saw.
+pub fn unpushed(root: &Path, branch: &str) -> Result<u64> {
+    if git(root, &["rev-parse", "--verify", "--quiet", "HEAD"]).is_err() {
+        return Ok(0);
+    }
+
+    let tracking = format!("refs/remotes/origin/{branch}");
+    let range = match git(root, &["rev-parse", "--verify", "--quiet", &tracking]) {
+        Ok(_) => format!("{tracking}..HEAD"),
+        Err(_) => "HEAD".to_string(),
+    };
+    let out = git(root, &["rev-list", "--count", &range])?;
+
+    Ok(out.trim().parse().unwrap_or(0))
+}
+
+/// Pushes the current branch to origin's branch of the same name.
+pub fn push(root: &Path, branch: &str, timeout: Duration) -> Result<()> {
+    git_remote(root, &["push", "--quiet", "origin", &format!("HEAD:refs/heads/{branch}")], timeout)?;
+    git(root, &["update-ref", &format!("refs/remotes/origin/{branch}"), "HEAD"])?;
+    info!(root = %root.display(), branch, "pushed the map");
+
+    Ok(())
 }
 
 #[doc(hidden)]

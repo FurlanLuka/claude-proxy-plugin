@@ -17,6 +17,8 @@ fn full_scan_writes_every_doc_with_one_or_three_workers() {
         assert!(summary.entries >= 4, "workers={workers}: {summary:?}");
         assert_eq!(summary.failed, 0);
         assert_eq!(summary.written, summary.entries);
+        assert!(summary.dollars > 0.0, "every call is priced");
+        assert!((state.tokens.values().map(|d| d.dollars).sum::<f64>() - summary.dollars).abs() < 1e-9);
         assert!(state.entries.values().all(|e| e.doc == DocStatus::Written));
         assert!(state.units.values().filter(|u| u.entry.is_some()).all(|u| u.state == UnitState::Green));
         assert!(state.entries.values().any(|e| e.kind() == EntryKind::System));

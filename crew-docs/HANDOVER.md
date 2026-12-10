@@ -94,4 +94,5 @@ Reported and left for a decision:
 - Decisions and state: `src/map/decisions.rs`, `model.rs`, `assemble.rs`, `render.rs`.
 - Prompts: `src/agents/` (`lead`, `reconcile`, `writer`, `taxonomy`, `area`, `overview`, `rename`).
 - Evals: `src/eval.rs`, cases in `evals/<case>/case.json`.
+- Server (`crew-docs serve`): `src/serve/` (`run.rs` loop and check, `next.rs` when to run, `publish.rs` commit and push, `status.rs`), MCP search in `src/view/mcp.rs` and `search.rs`, the budget mode of the spend gate in `pipeline/cost.rs`. README section "Run it as a server".
 - Free inspection without model calls: `crew-docs inspect [--unit <part of id>]` and `crew-docs scan --map-only --no-view`.

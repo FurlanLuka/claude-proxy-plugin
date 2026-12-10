@@ -54,13 +54,14 @@ impl Fixture {
             output: self.output(),
             sources: sources
                 .iter()
-                .map(|name| Source { name: name.to_string(), path: self.repo(name).canonicalize().unwrap(), branch: "main".into(), include: Vec::new() })
+                .map(|name| Source { name: name.to_string(), path: self.repo(name).canonicalize().unwrap(), branch: "main".into(), include: Vec::new(), url: None })
                 .collect(),
             exclude: Vec::new(),
             entry_points: Vec::new(),
             models: Models::default(),
             workers,
             max_workers: workers,
+            server: Default::default(),
         }
     }
 

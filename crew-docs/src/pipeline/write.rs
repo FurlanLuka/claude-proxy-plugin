@@ -13,6 +13,7 @@ use crate::map::catchup::{writer_size, WriterSize};
 use crate::map::model::{DocStatus, EntryKind, State, DOC_FORMAT};
 use crate::map::render::{clean_model_text, render_area, render_entry, render_overview};
 use crate::map::store;
+use crate::pipeline::cost;
 use crate::pipeline::run::{save, Progress, Snapshot};
 use crate::pipeline::workers::{self, Owner};
 use crate::util::today;
@@ -51,6 +52,8 @@ pub struct WriteResult {
     auth_failed: bool,
     usage: Usage,
     calls: u64,
+    /// The model the calls went to, for pricing them.
+    model: String,
     fingerprints: Vec<(String, String)>,
 }
 
@@ -130,7 +133,7 @@ pub fn write_docs(
     })?;
 
     if let Some(answer) = answer {
-        apply_overview(state, answer, progress);
+        apply_overview(state, &config.models.overview, answer, progress);
     }
 
     Ok(outcome)
@@ -177,11 +180,8 @@ impl Owner<WriteJob, WriteResult> for WriteOwner<'_> {
             info!(limit, "docs written side by side");
         }
 
-        let day = today();
-        let tokens = self.state.tokens.entry(day).or_default();
-        tokens.input += result.usage.input;
-        tokens.output += result.usage.output;
-        tokens.calls += result.calls;
+        let dollars = cost::call_cost(&result.model, result.usage.input, result.usage.output);
+        self.state.add_calls(&today(), result.usage.input, result.usage.output, dollars, result.calls);
 
         if result.auth_failed {
             self.stopped = result.outcome.err();
@@ -406,7 +406,7 @@ fn write_entry(llm: &dyn Llm, job: WriteJob) -> WriteResult {
     let mut request = job.request.clone();
     let mut last_error = String::new();
     let mut fallback: Option<WriterOutput> = None;
-    let done = |outcome, auth_failed, usage, calls| WriteResult { outcome, auth_failed, usage, calls, fingerprints: job.fingerprints.clone() };
+    let done = |outcome, auth_failed, usage, calls| WriteResult { outcome, auth_failed, usage, calls, model: job.request.model.clone(), fingerprints: job.fingerprints.clone() };
 
     for attempt in 0..2 {
         calls += 1;
@@ -499,7 +499,7 @@ fn assign_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Pro
                 return Ok(());
             }
         };
-        state.add_tokens(&today(), response.usage.input, response.usage.output);
+        state.add_tokens(&today(), response.usage.input, response.usage.output, cost::call_cost(&request.model, response.usage.input, response.usage.output));
 
         match taxonomy::parse(response.value, state) {
             Ok(placed) => {
@@ -583,7 +583,7 @@ fn write_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Prog
 
         for ((slug, name, _, hash, groups), response) in batch.iter().zip(responses) {
             let result = response.map_err(|e| e.to_string()).and_then(|response| {
-                state.add_tokens(&today(), response.usage.input, response.usage.output);
+                state.add_tokens(&today(), response.usage.input, response.usage.output, cost::call_cost(&config.models.writer, response.usage.input, response.usage.output));
                 area::parse(response.value, &groups.iter().map(String::as_str).collect::<Vec<_>>())
             });
             let area = state.areas.get_mut(slug).expect("area listed above");
@@ -624,10 +624,10 @@ fn overview_request(state: &State, config: &Config) -> LlmRequest {
     }
 }
 
-fn apply_overview(state: &mut State, answer: Result<LlmResponse, LlmError>, progress: Progress) {
+fn apply_overview(state: &mut State, model: &str, answer: Result<LlmResponse, LlmError>, progress: Progress) {
     match answer {
         Ok(response) => {
-            state.add_tokens(&today(), response.usage.input, response.usage.output);
+            state.add_tokens(&today(), response.usage.input, response.usage.output, cost::call_cost(model, response.usage.input, response.usage.output));
 
             match overview::parse(response.value) {
                 Ok(mut written) => {

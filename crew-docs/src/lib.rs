@@ -52,7 +52,16 @@ pub mod pipeline {
     pub mod write;
 }
 
+pub mod serve {
+    pub mod next;
+    pub mod publish;
+    pub mod run;
+    pub mod status;
+}
+
 pub mod view {
+    pub mod mcp;
+    pub mod search;
     pub mod server;
 }
 

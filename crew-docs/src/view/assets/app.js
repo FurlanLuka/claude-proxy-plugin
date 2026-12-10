@@ -386,7 +386,48 @@ function render(state) {
   renderReader(state, groups);
 }
 
+function minutesAgo(ms) {
+  const minutes = Math.max(0, Math.round((Date.now() - ms) / 60000));
+  return minutes === 0 ? "just now" : minutes + " min ago";
+}
+
+// One line on what the server is doing, from /server.json; hidden for `crew-docs view`.
+function serverLine(status) {
+  const spend = "$" + status.month_spend.toFixed(2) + " of $" + status.budget_dollars.toFixed(2) + " this month (UTC)";
+  if (status.paused) {
+    return {
+      warn: true,
+      text: "Paused: the monthly budget is used up. The next update needs about $" + status.paused.needs.toFixed(2) +
+        ", $" + status.paused.left.toFixed(2) + " is left. Resumes " + status.paused.resumes + " UTC, or restart with a higher limit.",
+    };
+  }
+  if (status.push_error) {
+    return { warn: true, text: "Pushing the docs fails, " + status.unpushed + " commits not pushed: " + status.push_error };
+  }
+  if (status.last_error) return { warn: true, text: status.last_result + ": " + status.last_error };
+  const checked = status.checking ? "checking now" : status.last_check_ms ? "checked " + minutesAgo(status.last_check_ms) : "starting";
+  return { warn: false, text: "Watching " + status.sources.length + " repos · " + checked + " · " + status.last_result + " · " + spend };
+}
+
+async function pollServer() {
+  const node = byId("server");
+  try {
+    const response = await fetch("/server.json", { cache: "no-store" });
+    if (!response.ok) {
+      node.hidden = true;
+      return;
+    }
+    const line = serverLine(await response.json());
+    node.textContent = line.text;
+    node.classList.toggle("warn", line.warn);
+    node.hidden = false;
+  } catch (error) {
+    node.hidden = true;
+  }
+}
+
 async function poll() {
+  pollServer();
   let running = false;
   try {
     const response = await fetch("/state.json", { cache: "no-store" });
