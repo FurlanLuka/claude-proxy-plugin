@@ -1,0 +1,477 @@
+//! What search looks through, built once from the map's state: each doc as a name, the places it sits
+//! (area, group, repos) and passages of prose that know their section and heading; and every route,
+//! function, file and test as a line of code with the docs it belongs to.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+use crate::map::model::{DocStatus, Entry, EntryKind, State};
+use crate::search::query::words;
+use crate::util::slugify;
+
+/// Where entries with no area are listed.
+pub const OTHER_AREA: &str = "other";
+const OTHER_NAME: &str = "Other";
+
+/// How much a match in each part of a doc counts. With the name and code weights in rank.rs the order
+/// is: name, description, routes, functions, walkthrough, files, technical text.
+pub const WHAT_WEIGHT: f64 = 8.0;
+pub const HOW_WEIGHT: f64 = 4.0;
+pub const TECHNICAL_WEIGHT: f64 = 3.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DocKind {
+    Feature,
+    System,
+    Area,
+    Overview,
+}
+
+impl DocKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Feature => "feature",
+            Self::System => "system",
+            Self::Area => "area",
+            Self::Overview => "overview",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Section {
+    /// "What it does", or an area's or the overview's summary.
+    What,
+    /// The plain walkthrough, or an area's group descriptions, or how the overview's parts connect.
+    HowItWorks,
+    Technical,
+}
+
+impl Section {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::What => "what",
+            Self::HowItWorks => "how_it_works",
+            Self::Technical => "technical",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Passage {
+    pub section: Section,
+    pub heading: Option<String>,
+    /// Which part of its section: the walkthrough's headed part, or the technical paragraph. `None`
+    /// for text before the first heading and for one-part sections.
+    pub part: Option<usize>,
+    /// The text without Markdown marks, one line.
+    pub text: String,
+    pub low: String,
+    /// The same text with identifiers as their words, for matching only.
+    pub split: String,
+    pub weight: f64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum CodeKind {
+    Route,
+    Function,
+    File,
+    Test,
+}
+
+impl CodeKind {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Route => "route",
+            Self::Function => "function",
+            Self::File => "file",
+            Self::Test => "test",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct CodeLine {
+    pub kind: CodeKind,
+    /// As shown: "GET /v1/tasks/:id", "TaskService.create", "api:src/tasks.ts".
+    pub line: String,
+    /// Lowercase, with identifiers also as their words.
+    pub low: String,
+    /// A function's file ("api:src/tasks.ts") and lines.
+    pub file: Option<String>,
+    pub lines: Option<(u32, u32)>,
+    /// Indexes into [`Index::docs`].
+    pub docs: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Doc {
+    pub id: String,
+    pub name: String,
+    pub kind: DocKind,
+    pub area_id: String,
+    pub area_name: String,
+    pub group: String,
+    pub repos: Vec<String>,
+    /// Its doc has been written (an entry); areas and the overview count as written when they have text.
+    pub written: bool,
+    /// How many entries it uses or is used by, a hint of how central it is.
+    pub connections: usize,
+    pub name_low: String,
+    /// Area, group, repos and kind, lowercase: matched weakly.
+    pub place_low: String,
+    pub passages: Vec<Passage>,
+    /// Indexes into [`Index::code`] of the lines that belong to this doc.
+    pub code: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct AreaInfo {
+    pub id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Default)]
+pub struct Index {
+    pub docs: Vec<Doc>,
+    pub code: Vec<CodeLine>,
+    /// Words of four letters or more in the map, with how often they appear: what typos are corrected to.
+    pub vocabulary: HashMap<String, u32>,
+    /// Areas that hold at least one doc, largest first.
+    pub areas: Vec<AreaInfo>,
+}
+
+impl Index {
+    pub fn build(state: &State) -> Self {
+        let mut index = Index::default();
+        let entries: Vec<&Entry> = state.settled_entries().collect();
+        let doc_of: HashMap<&str, usize> = entries.iter().enumerate().map(|(i, e)| (e.slug.as_str(), i)).collect();
+
+        for entry in &entries {
+            index.docs.push(entry_doc(state, entry));
+        }
+
+        index.add_code(state, &entries, &doc_of);
+        index.add_area_docs(state);
+
+        if let Some(overview) = &state.overview {
+            let mut passages = Vec::new();
+            push_passage(&mut passages, Section::What, None, None, &overview.summary, WHAT_WEIGHT);
+            push_passage(&mut passages, Section::HowItWorks, None, None, &overview.how_it_connects, HOW_WEIGHT);
+            index.docs.push(Doc {
+                id: "overview".into(),
+                name: "Map overview".into(),
+                kind: DocKind::Overview,
+                area_id: String::new(),
+                area_name: String::new(),
+                group: String::new(),
+                repos: state.sources.iter().map(|s| s.name.clone()).collect(),
+                written: !overview.summary.is_empty(),
+                connections: 0,
+                name_low: "map overview".into(),
+                place_low: String::new(),
+                passages,
+                code: Vec::new(),
+            });
+        }
+
+        index.areas = areas_by_size(&index.docs);
+        index.vocabulary = vocabulary(&index);
+        index
+    }
+
+    /// Whether a needle appears anywhere at all: a word that does not is a candidate typo.
+    pub fn mentions(&self, needle: &str) -> bool {
+        self.docs.iter().any(|d| {
+            d.name_low.contains(needle) || d.place_low.contains(needle) || d.passages.iter().any(|p| p.low.contains(needle) || p.split.contains(needle))
+        }) || self.code.iter().any(|c| c.low.contains(needle))
+    }
+
+    pub fn doc(&self, id: &str) -> Option<&Doc> {
+        self.docs.iter().find(|d| d.id == id && matches!(d.kind, DocKind::Feature | DocKind::System))
+    }
+
+    fn add_code(&mut self, state: &State, entries: &[&Entry], doc_of: &HashMap<&str, usize>) {
+        let owner = |slug: Option<&String>| slug.and_then(|s| doc_of.get(s.as_str()).copied());
+        let mut files: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+
+        for (i, entry) in entries.iter().enumerate() {
+            for route in route_lines(entry) {
+                self.push_code(CodeLine { kind: CodeKind::Route, low: code_low(&route), line: route, file: None, lines: None, docs: vec![i] });
+            }
+
+            for test in &entry.test_files {
+                self.push_code(CodeLine { kind: CodeKind::Test, low: code_low(test), line: test.clone(), file: None, lines: None, docs: vec![i] });
+            }
+        }
+
+        for unit in state.units.values() {
+            let doc = owner(unit.entry.as_ref());
+            let file = format!("{}:{}", unit.source, unit.path);
+            let docs: Vec<usize> = doc.into_iter().collect();
+            files.entry(file.clone()).or_default().extend(doc);
+
+            if unit.file_level || unit.name == crate::parse::units::TOP_LEVEL {
+                continue;
+            }
+
+            self.push_code(CodeLine {
+                kind: CodeKind::Function,
+                low: code_low(&unit.qualified),
+                line: unit.qualified.clone(),
+                file: Some(file),
+                lines: Some((unit.start_line, unit.end_line)),
+                docs,
+            });
+        }
+
+        for (file, docs) in files {
+            let path = file.split_once(':').map_or(file.as_str(), |(_, p)| p);
+            let low = format!("{} {}", path.to_lowercase(), words(path));
+            self.push_code(CodeLine { kind: CodeKind::File, low, line: file, file: None, lines: None, docs: docs.into_iter().collect() });
+        }
+    }
+
+    fn push_code(&mut self, line: CodeLine) {
+        let at = self.code.len();
+
+        for &doc in &line.docs {
+            self.docs[doc].code.push(at);
+        }
+
+        self.code.push(line);
+    }
+
+    fn add_area_docs(&mut self, state: &State) {
+        for area in state.areas.values() {
+            let mut passages = Vec::new();
+            push_passage(&mut passages, Section::What, None, None, area.summary.as_deref().unwrap_or(""), WHAT_WEIGHT);
+
+            for (part, (group, text)) in area.groups.iter().enumerate() {
+                push_passage(&mut passages, Section::HowItWorks, Some(group.clone()), Some(part), text, HOW_WEIGHT);
+            }
+
+            self.docs.push(Doc {
+                id: area.slug.clone(),
+                name: area.name.clone(),
+                kind: DocKind::Area,
+                area_id: area.slug.clone(),
+                area_name: area.name.clone(),
+                group: String::new(),
+                repos: Vec::new(),
+                written: area.summary.is_some(),
+                connections: 0,
+                name_low: area.name.to_lowercase(),
+                place_low: String::new(),
+                passages,
+                code: Vec::new(),
+            });
+        }
+    }
+}
+
+fn entry_doc(state: &State, entry: &Entry) -> Doc {
+    let kind = match entry.kind() {
+        EntryKind::System => DocKind::System,
+        _ => DocKind::Feature,
+    };
+    let (area_id, area_name) = match &entry.area {
+        Some(name) => (slugify(name), state.areas.get(&slugify(name)).map_or(name.clone(), |a| a.name.clone())),
+        None => (OTHER_AREA.to_string(), OTHER_NAME.to_string()),
+    };
+    let group = entry.group.clone().unwrap_or_else(|| OTHER_NAME.to_string());
+    let mut passages = Vec::new();
+    push_passage(&mut passages, Section::What, None, None, entry.what_it_does.as_deref().unwrap_or(""), WHAT_WEIGHT);
+
+    for part in split_walkthrough(entry.walkthrough.as_deref().unwrap_or("")) {
+        push_passage(&mut passages, Section::HowItWorks, part.heading, part.part, &part.text, HOW_WEIGHT);
+    }
+
+    for part in split_technical(entry.how_it_works.as_deref().unwrap_or("")) {
+        push_passage(&mut passages, Section::Technical, part.heading, part.part, &part.text, TECHNICAL_WEIGHT);
+    }
+
+    Doc {
+        id: entry.slug.clone(),
+        name: entry.name.clone(),
+        kind,
+        place_low: format!("{area_name} {group} {} {}", entry.sources.join(" "), kind.as_str()).to_lowercase(),
+        area_id,
+        area_name,
+        group,
+        repos: entry.sources.clone(),
+        written: entry.doc == DocStatus::Written,
+        connections: entry.uses.len() + entry.used_by.len(),
+        name_low: entry.name.to_lowercase(),
+        passages,
+        code: Vec::new(),
+    }
+}
+
+/// One part of a split section, as Markdown.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    pub heading: Option<String>,
+    pub part: Option<usize>,
+    pub text: String,
+}
+
+/// The walkthrough cut at its `###` and `####` headings. Text before the first heading has no part
+/// number; headed parts count from 0.
+pub fn split_walkthrough(markdown: &str) -> Vec<Part> {
+    let mut parts = Vec::new();
+    let mut current = Part { heading: None, part: None, text: String::new() };
+    let mut headed = 0;
+
+    for line in markdown.lines() {
+        let trimmed = line.trim_start();
+        let heading = trimmed.strip_prefix("#### ").or_else(|| trimmed.strip_prefix("### "));
+
+        match heading {
+            Some(title) => {
+                if current.heading.is_some() || !current.text.trim().is_empty() {
+                    parts.push(current);
+                }
+
+                current = Part { heading: Some(title.trim().to_string()), part: Some(headed), text: String::new() };
+                headed += 1;
+            }
+            None => {
+                current.text.push_str(line);
+                current.text.push('\n');
+            }
+        }
+    }
+
+    if current.heading.is_some() || !current.text.trim().is_empty() {
+        parts.push(current);
+    }
+
+    for part in &mut parts {
+        part.text = part.text.trim().to_string();
+    }
+
+    parts
+}
+
+/// The technical details cut into paragraphs, numbered from 0. A paragraph opening with a short bold
+/// phrase (`**Retries.**`) takes it as its heading.
+pub fn split_technical(markdown: &str) -> Vec<Part> {
+    markdown
+        .split("\n\n")
+        .map(str::trim)
+        .filter(|p| !p.is_empty())
+        .enumerate()
+        .map(|(i, text)| Part { heading: bold_lead(text), part: Some(i), text: text.to_string() })
+        .collect()
+}
+
+fn bold_lead(text: &str) -> Option<String> {
+    let rest = text.strip_prefix("**")?;
+    let end = rest.find("**")?;
+    let lead = &rest[..end];
+
+    (2..=60).contains(&lead.chars().count()).then(|| lead.trim_end_matches(['.', ':']).trim().to_string())
+}
+
+fn push_passage(passages: &mut Vec<Passage>, section: Section, heading: Option<String>, part: Option<usize>, markdown: &str, weight: f64) {
+    let text = plain(markdown);
+
+    if text.is_empty() && heading.is_none() {
+        return;
+    }
+
+    let low = text.to_lowercase();
+    let split = words(&text);
+    passages.push(Passage { section, heading, part, text, low, split, weight });
+}
+
+/// Markdown marks dropped and whitespace folded: what a snippet shows.
+pub fn plain(markdown: &str) -> String {
+    markdown
+        .chars()
+        .filter(|c| !matches!(c, '`' | '*' | '#' | '>'))
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn code_low(line: &str) -> String {
+    format!("{} {}", line.to_lowercase(), words(line))
+}
+
+/// An entry's routes as a client calls them where the full path is known, as written elsewhere, and its
+/// other ways in (jobs, commands, screens) as they are.
+fn route_lines(entry: &Entry) -> Vec<String> {
+    let mut lines: BTreeSet<String> = BTreeSet::new();
+
+    for label in &entry.entry_points {
+        match entry.full_routes.get(label).filter(|full| !full.is_empty()) {
+            Some(full) => lines.extend(full.iter().cloned()),
+            None => {
+                lines.insert(label.clone());
+            }
+        }
+    }
+
+    lines.into_iter().collect()
+}
+
+fn areas_by_size(docs: &[Doc]) -> Vec<AreaInfo> {
+    let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+
+    for doc in docs.iter().filter(|d| matches!(d.kind, DocKind::Feature | DocKind::System)) {
+        *counts.entry((doc.area_id.clone(), doc.area_name.clone())).or_default() += 1;
+    }
+
+    let mut areas: Vec<((String, String), usize)> = counts.into_iter().collect();
+    areas.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0 .1.cmp(&b.0 .1)));
+    areas.into_iter().map(|((id, name), _)| AreaInfo { id, name }).collect()
+}
+
+fn vocabulary(index: &Index) -> HashMap<String, u32> {
+    let mut counts: HashMap<String, u32> = HashMap::new();
+    let mut learn = |text: &str| {
+        for word in text.split(|c: char| !c.is_ascii_lowercase()).filter(|w| w.len() >= 4) {
+            *counts.entry(word.to_string()).or_default() += 1;
+        }
+    };
+
+    for doc in &index.docs {
+        learn(&doc.name_low);
+        doc.passages.iter().for_each(|p| learn(&p.split));
+    }
+
+    index.code.iter().for_each(|c| learn(&c.low));
+    counts
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_walkthrough_splits_at_its_headings() {
+        let parts = split_walkthrough("Intro line.\n\n### Inviting\n\nSend it.\n\n#### Resending\n\nAgain.\n");
+
+        assert_eq!(parts.len(), 3);
+        assert_eq!((parts[0].heading.as_deref(), parts[0].part, parts[0].text.as_str()), (None, None, "Intro line."));
+        assert_eq!((parts[1].heading.as_deref(), parts[1].part), (Some("Inviting"), Some(0)));
+        assert_eq!((parts[2].heading.as_deref(), parts[2].part, parts[2].text.as_str()), (Some("Resending"), Some(1), "Again."));
+    }
+
+    #[test]
+    fn technical_paragraphs_take_their_bold_lead_as_heading() {
+        let parts = split_technical("**Generation routing.** `process` reads it.\n\nNo lead here.\n");
+
+        assert_eq!(parts[0].heading.as_deref(), Some("Generation routing"));
+        assert_eq!(parts[1].heading, None);
+        assert_eq!(parts[1].part, Some(1));
+    }
+
+    #[test]
+    fn plain_text_drops_markdown_marks() {
+        assert_eq!(plain("**Bold** `code`\n\n> quote ### x"), "Bold code quote x");
+    }
+}

@@ -10,6 +10,7 @@ use tracing::warn;
 
 use crate::map::store;
 use crate::serve::status::{self, SharedStatus};
+use crate::view::api::{self, IndexCache};
 use crate::view::mcp;
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
@@ -37,6 +38,7 @@ struct Site {
     /// the map through DNS rebinding.
     hosts: Vec<String>,
     status: Option<SharedStatus>,
+    index: IndexCache,
 }
 
 impl View {
@@ -46,7 +48,7 @@ impl View {
         let port = server.server_addr().to_ip().expect("bound to an IP address").port();
         let hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")];
 
-        Ok(Self::spawn(server, Site { output, hosts, status: None }))
+        Ok(Self::spawn(server, Site { output, hosts, status: None, index: IndexCache::default() }))
     }
 
     /// Binds exactly `listen` for `crew-docs serve`, with no fallback port: agents keep the MCP URL.
@@ -65,7 +67,7 @@ impl View {
             }
         }
 
-        Ok(Self::spawn(server, Site { output, hosts: allowed, status: Some(status) }))
+        Ok(Self::spawn(server, Site { output, hosts: allowed, status: Some(status), index: IndexCache::default() }))
     }
 
     fn spawn(server: Server, site: Site) -> Self {
@@ -145,7 +147,10 @@ fn plain(status: u16, text: &str) -> Reply {
 }
 
 fn respond(mut request: Request, site: &Site) {
-    let path = request.url().split('?').next().unwrap_or("").to_string();
+    let (path, query) = match request.url().split_once('?') {
+        Some((path, query)) => (path.to_string(), query.to_string()),
+        None => (request.url().to_string(), String::new()),
+    };
     let (status, content_type, body): Reply = if !host_allowed(&request, site) {
         let host: String = header_value(&request, "Host").unwrap_or("").chars().take(100).collect();
         warn!(host, "refused a request for a host name not in server.hosts");
@@ -154,6 +159,11 @@ fn respond(mut request: Request, site: &Site) {
         answer_mcp(&mut request, site)
     } else if request.method() != &Method::Get {
         plain(405, "method not allowed")
+    } else if let Some(answer) = api::respond(&path, &query, &site.index, &site.output) {
+        match answer {
+            Ok(value) => (200, "application/json", serde_json::to_vec(&value).unwrap_or_default()),
+            Err(error) => (error.status(), "application/json", error.body()),
+        }
     } else {
         match path.as_str() {
             "/" | "/index.html" => (200, "text/html; charset=utf-8", INDEX_HTML.as_bytes().to_vec()),
@@ -206,7 +216,9 @@ fn answer_mcp(request: &mut Request, site: &Site) -> Reply {
         return plain(413, "message too large");
     }
 
-    match mcp::handle(&site.output, &body) {
+    let index = || site.index.get(&site.output).map(|(_, index)| index).map_err(|e| e.message());
+
+    match mcp::handle(&site.output, &index, &body) {
         Some(reply) => (200, "application/json", serde_json::to_vec(&reply).unwrap_or_default()),
         None => (202, "application/json", Vec::new()),
     }

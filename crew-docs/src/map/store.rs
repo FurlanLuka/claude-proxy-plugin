@@ -13,6 +13,14 @@ pub fn state_path(output: &Path) -> PathBuf {
     output.join(STATE_FILE)
 }
 
+/// The map was written by a crew-docs that keeps its state differently.
+#[derive(Debug, thiserror::Error)]
+#[error("{} was written by another crew-docs version ({found}, expected {STATE_VERSION}); move it away to rescan", path.display())]
+pub struct OtherVersion {
+    pub path: PathBuf,
+    pub found: u32,
+}
+
 pub fn load(output: &Path) -> Result<Option<State>> {
     let path = state_path(output);
 
@@ -21,16 +29,21 @@ pub fn load(output: &Path) -> Result<Option<State>> {
     }
 
     let text = std::fs::read_to_string(&path).with_context(|| format!("reading {}", path.display()))?;
+
+    // The version first: another version's state may not parse as this one's at all.
+    #[derive(serde::Deserialize)]
+    struct Versioned {
+        version: u32,
+    }
+
+    if let Ok(Versioned { version }) = serde_json::from_str::<Versioned>(&text) {
+        if version != STATE_VERSION {
+            return Err(OtherVersion { path, found: version }.into());
+        }
+    }
+
     let state: State =
         serde_json::from_str(&text).with_context(|| format!("parsing {}", path.display()))?;
-
-    if state.version != STATE_VERSION {
-        bail!(
-            "{} was written by another crew-docs version ({}, expected {STATE_VERSION}); move it away to rescan",
-            path.display(),
-            state.version
-        );
-    }
 
     Ok(Some(state))
 }

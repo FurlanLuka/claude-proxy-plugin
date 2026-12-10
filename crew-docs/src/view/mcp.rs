@@ -6,7 +6,23 @@ use std::path::Path;
 use serde_json::{json, Value};
 use tracing::{info, warn};
 
-use crate::view::search::{self, DEFAULT_LIMIT};
+use std::sync::Arc;
+
+use anyhow::{bail, Context, Result};
+
+use crate::map::store::OVERVIEW_FILE;
+use crate::search::index::{DocKind, Index, Section};
+use crate::search::rank;
+use crate::util::slugify;
+
+/// Matches returned when the agent does not say, and the most it may ask for.
+const DEFAULT_LIMIT: usize = 8;
+const MAX_LIMIT: usize = 20;
+/// Folders of docs an agent may read.
+const FOLDERS: [&str; 3] = ["areas", "features", "systems"];
+
+/// The map's search index, built on demand; the error says why there is none.
+pub type IndexSource<'a> = &'a dyn Fn() -> std::result::Result<Arc<Index>, String>;
 
 /// Protocol versions this server speaks, newest first. A client asking for another gets the newest.
 const PROTOCOL_VERSIONS: [&str; 3] = ["2025-06-18", "2025-03-26", "2024-11-05"];
@@ -21,7 +37,7 @@ const METHOD_NOT_FOUND: i64 = -32601;
 const INVALID_PARAMS: i64 = -32602;
 
 /// Answers one POSTed message. `None` for a notification, which gets no reply.
-pub fn handle(output: &Path, body: &[u8]) -> Option<Value> {
+pub fn handle(output: &Path, index: IndexSource, body: &[u8]) -> Option<Value> {
     let message: Value = match serde_json::from_slice(body) {
         Ok(message) => message,
         Err(e) => return Some(error(Value::Null, PARSE_ERROR, &format!("not JSON: {e}"))),
@@ -40,7 +56,7 @@ pub fn handle(output: &Path, body: &[u8]) -> Option<Value> {
         "initialize" => Ok(initialize(&params)),
         "ping" => Ok(json!({})),
         "tools/list" => Ok(json!({ "tools": tools() })),
-        "tools/call" => call_tool(output, &params),
+        "tools/call" => call_tool(output, index, &params),
         _ => Err((METHOD_NOT_FOUND, format!("unknown method {method}"))),
     };
 
@@ -75,7 +91,7 @@ fn tools() -> Value {
                 "type": "object",
                 "properties": {
                     "query": { "type": "string", "description": "Words to look for, e.g. \"invoice reminders\" or a function name." },
-                    "limit": { "type": "integer", "minimum": 1, "maximum": search::MAX_LIMIT, "description": "How many matches, 8 if left out." }
+                    "limit": { "type": "integer", "minimum": 1, "maximum": MAX_LIMIT, "description": "How many matches, 8 if left out." }
                 },
                 "required": ["query"]
             }
@@ -92,23 +108,27 @@ fn tools() -> Value {
     ])
 }
 
-fn call_tool(output: &Path, params: &Value) -> Result<Value, (i64, String)> {
+fn call_tool(output: &Path, index: IndexSource, params: &Value) -> std::result::Result<Value, (i64, String)> {
     let name = params.get("name").and_then(Value::as_str).ok_or((INVALID_PARAMS, "tools/call needs a tool name".to_string()))?;
     let arguments = params.get("arguments").cloned().unwrap_or(Value::Null);
 
     match name {
         "search_docs" => {
             let query = arguments.get("query").and_then(Value::as_str).ok_or((INVALID_PARAMS, "search_docs needs a query".to_string()))?;
-            let limit = arguments.get("limit").and_then(Value::as_u64).map(|l| l as usize).unwrap_or(DEFAULT_LIMIT);
-            let hits = search::search(&search::load_docs(output), query, limit);
-            info!(query, limit, results = hits.len(), "mcp search");
+            let limit = arguments.get("limit").and_then(Value::as_u64).map_or(DEFAULT_LIMIT, |l| l as usize).clamp(1, MAX_LIMIT);
+            let index = match index() {
+                Ok(index) => index,
+                Err(reason) => return Ok(text_result(&format!("No map to search: {reason}"), true)),
+            };
+            let text = search_text(&index, query, limit);
+            info!(query, limit, "mcp search");
 
-            Ok(text_result(&format_hits(query, &hits), false))
+            Ok(text_result(&text, false))
         }
         "read_doc" => {
             let path = arguments.get("path").and_then(Value::as_str).ok_or((INVALID_PARAMS, "read_doc needs a path".to_string()))?;
 
-            match search::read_doc(output, path) {
+            match read_doc(output, path) {
                 Ok(text) => {
                     info!(path, "mcp read");
                     Ok(text_result(&text, false))
@@ -127,29 +147,80 @@ fn text_result(text: &str, is_error: bool) -> Value {
     json!({ "content": [{ "type": "text", "text": text }], "isError": is_error })
 }
 
-fn format_hits(query: &str, hits: &[search::Hit]) -> String {
+/// Where a doc's Markdown is, as `read_doc` takes it.
+fn doc_path(kind: DocKind, id: &str) -> String {
+    match kind {
+        DocKind::Feature => format!("features/{id}.md"),
+        DocKind::System => format!("systems/{id}.md"),
+        DocKind::Area => format!("areas/{id}.md"),
+        DocKind::Overview => OVERVIEW_FILE.to_string(),
+    }
+}
+
+/// The best written docs for `query`, as text an agent reads: path, kind and name, the plain summary,
+/// and the passage that matched.
+fn search_text(index: &Index, query: &str, limit: usize) -> String {
+    let (terms, corrections) = rank::prepare(index, query, false);
+    let (hits, matched) = rank::search_docs(index, &terms, |doc| doc.written);
+    info!(query, results = hits.len(), "mcp search results");
+
     if hits.is_empty() {
         return format!("No doc mentions {query:?}. Read overview.md for the list of every feature and system, or try other words.");
     }
 
     let mut out = String::new();
 
-    for hit in hits {
-        out.push_str(&format!("{} ({}): {}\n", hit.path, hit.kind, hit.title));
+    for c in &corrections {
+        out.push_str(&format!("Searched for {:?} instead of {:?}.\n", c.to, c.from));
+    }
 
-        if !hit.summary.is_empty() {
-            out.push_str(&format!("  {}\n", hit.summary));
+    if matched == rank::Matched::Some {
+        out.push_str("No doc mentions every word; these mention some.\n");
+    }
+
+    if !out.is_empty() {
+        out.push('\n');
+    }
+
+    for hit in hits.iter().take(limit) {
+        let doc = &index.docs[hit.doc];
+        let summary = doc.passages.iter().find(|p| p.section == Section::What).map(|p| rank::snippet(&p.text, 0)).unwrap_or_default();
+        out.push_str(&format!("{} ({}): {}\n", doc_path(doc.kind, &doc.id), doc.kind.as_str(), doc.name));
+
+        if !summary.is_empty() {
+            out.push_str(&format!("  {summary}\n"));
         }
 
-        out.push_str(&format!("  > {}\n\n", hit.snippet));
+        if let Some(passage) = &hit.passage {
+            out.push_str(&format!("  > {}\n", passage.snippet));
+        }
+
+        out.push('\n');
     }
 
     out
 }
 
+/// Reads one doc by its path in the map. Only the overview and docs in the map's own folders, by a
+/// clean slug: an agent's path is never joined onto the folder as given.
+pub fn read_doc(output: &Path, path: &str) -> Result<String> {
+    let allowed = path == OVERVIEW_FILE
+        || path.split_once('/').is_some_and(|(folder, file)| {
+            FOLDERS.contains(&folder) && file.strip_suffix(".md").is_some_and(|slug| !slug.is_empty() && slugify(slug) == slug)
+        });
+
+    if !allowed {
+        bail!("no doc at {path:?}: use overview.md or a path from search_docs, like features/<name>.md");
+    }
+
+    std::fs::read_to_string(output.join(path)).with_context(|| format!("no doc at {path}"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use crate::map::model::{DocStatus, Entry, State};
 
     fn map() -> tempfile::TempDir {
         let dir = tempfile::tempdir().unwrap();
@@ -159,8 +230,26 @@ mod tests {
         dir
     }
 
+    fn index() -> Arc<Index> {
+        let mut state = State::new();
+        let entry = |slug: &str, name: &str, what: &str, doc| Entry {
+            slug: slug.into(),
+            name: name.into(),
+            what_it_does: Some(what.into()),
+            doc,
+            ..Entry::default()
+        };
+        state.entries.insert("reminders".into(), entry("reminders", "Due-date reminders", "Emails a reminder when a task is due.", DocStatus::Written));
+        state.entries.insert("digest".into(), entry("digest", "Reminder digest", "A weekly reminder email.", DocStatus::Pending));
+        state.overview = Some(crate::map::model::Overview { summary: "A task tracker that emails reminders.".into(), ..Default::default() });
+
+        Arc::new(Index::build(&state))
+    }
+
     fn call(dir: &Path, message: Value) -> Value {
-        handle(dir, message.to_string().as_bytes()).expect("a reply")
+        let built = index();
+        let source = move || Ok(built.clone());
+        handle(dir, &source, message.to_string().as_bytes()).expect("a reply")
     }
 
     #[test]
@@ -190,10 +279,13 @@ mod tests {
         let dir = map();
 
         let found = call(dir.path(), json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/call", "params": { "name": "search_docs", "arguments": { "query": "reminder email" } } }));
+        let text = found["result"]["content"][0]["text"].as_str().unwrap();
+        assert!(text.contains("overview.md (overview): Map overview"), "{text}");
+        assert!(!text.contains("digest"), "a doc not written yet is not offered: {text}");
         let read = call(dir.path(), json!({ "jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": { "name": "read_doc", "arguments": { "path": "features/reminders.md" } } }));
         let refused = call(dir.path(), json!({ "jsonrpc": "2.0", "id": 5, "method": "tools/call", "params": { "name": "read_doc", "arguments": { "path": "../state.json" } } }));
 
-        assert!(found["result"]["content"][0]["text"].as_str().unwrap().starts_with("features/reminders.md (feature): Due-date reminders"));
+        assert!(text.starts_with("features/reminders.md (feature): Due-date reminders"), "{text}");
         assert!(read["result"]["content"][0]["text"].as_str().unwrap().starts_with("# Due-date reminders"));
         assert_eq!(refused["result"]["isError"], true);
     }
@@ -202,7 +294,9 @@ mod tests {
     fn bad_messages_get_json_rpc_errors() {
         let dir = map();
 
-        assert_eq!(handle(dir.path(), b"{nope").unwrap()["error"]["code"], PARSE_ERROR);
+        let built = index();
+        let source = move || Ok(built.clone());
+        assert_eq!(handle(dir.path(), &source, b"{nope").unwrap()["error"]["code"], PARSE_ERROR);
         assert_eq!(call(dir.path(), json!([{ "jsonrpc": "2.0", "id": 1, "method": "ping" }]))["error"]["code"], INVALID_REQUEST);
         assert_eq!(call(dir.path(), json!({ "jsonrpc": "2.0", "id": 1, "method": "resources/list" }))["error"]["code"], METHOD_NOT_FOUND);
         assert_eq!(call(dir.path(), json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "search_docs", "arguments": {} } }))["error"]["code"], INVALID_PARAMS);
@@ -210,6 +304,34 @@ mod tests {
 
     #[test]
     fn notifications_get_no_reply() {
-        assert!(handle(map().path(), br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+        let source = || Err("no map".to_string());
+        assert!(handle(map().path(), &source, br#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#).is_none());
+    }
+
+    #[test]
+    fn without_a_map_search_says_so() {
+        let source = || Err("no map yet: run crew-docs scan".to_string());
+        let message = json!({ "jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": { "name": "search_docs", "arguments": { "query": "x" } } });
+
+        let reply = handle(map().path(), &source, message.to_string().as_bytes()).unwrap();
+
+        assert_eq!(reply["result"]["isError"], true);
+        assert!(reply["result"]["content"][0]["text"].as_str().unwrap().contains("no map yet"));
+    }
+
+    #[test]
+    fn only_map_docs_can_be_read() {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(dir.path().join("features")).unwrap();
+        std::fs::write(dir.path().join("features/tasks.md"), "# Tasks\n").unwrap();
+        std::fs::write(dir.path().join("overview.md"), "# Map overview\n").unwrap();
+        std::fs::write(dir.path().join("state.json"), "{}").unwrap();
+
+        assert_eq!(read_doc(dir.path(), "features/tasks.md").unwrap(), "# Tasks\n");
+        assert!(read_doc(dir.path(), "overview.md").is_ok());
+
+        for bad in ["state.json", "../state.json", "features/../state.json", "/etc/passwd", "features/Tasks.md", "secrets/x.md", "features/.md", "features/missing.md"] {
+            assert!(read_doc(dir.path(), bad).is_err(), "{bad}");
+        }
     }
 }

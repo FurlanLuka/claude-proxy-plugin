@@ -24,6 +24,7 @@ pub fn assemble(state: &mut State, input: &AssembleInput) {
     let owners: Vec<Option<String>> = (0..corpus.len()).map(owner_of).collect();
 
     let mut eps: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut full_routes: BTreeMap<String, BTreeMap<String, BTreeSet<String>>> = BTreeMap::new();
     let mut uses: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut used_by: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     // entry → entry it calls → called definition → how often
@@ -39,6 +40,12 @@ pub fn assemble(state: &mut State, input: &AssembleInput) {
         for &seed in &ep.seeds {
             if let Some(slug) = &owners[seed] {
                 eps.entry(slug.clone()).or_default().insert(ep.label.clone());
+
+                // Two routers can write the same route (`GET /:id`); their full paths are merged.
+                if let (Some(_), Some((verb, _))) = (&ep.route, ep.label.split_once(' ')) {
+                    let full = full_routes.entry(slug.clone()).or_default().entry(ep.label.clone()).or_default();
+                    full.extend(ep.mounted.iter().map(|path| format!("{verb} {path}")));
+                }
             }
         }
     }
@@ -111,6 +118,12 @@ pub fn assemble(state: &mut State, input: &AssembleInput) {
 
     for (slug, entry) in state.entries.iter_mut() {
         entry.entry_points = to_vec(&mut eps, slug);
+        entry.full_routes = full_routes
+            .remove(slug)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|(label, paths)| (label, paths.into_iter().collect()))
+            .collect();
         entry.uses = to_vec(&mut uses, slug);
         entry.used_by = to_vec(&mut used_by, slug);
         entry.calls = called.remove(slug).unwrap_or_default().into_iter().map(|(to, names)| (to, most_called(names))).collect();
@@ -187,5 +200,41 @@ mod tests {
             state.links,
             vec![Link { from: "ios-reminders".into(), to: "reminders".into(), reason: "same route /tasks/*/remind".into() }]
         );
+    }
+
+    #[test]
+    fn routes_keep_every_full_path_they_are_mounted_under() {
+        let c = corpus(&[
+            ("api", "app.js", "const tasks = require('./tasks')\napp.use('/v1/tasks', tasks);\napp.use('/v2/tasks', tasks);\n"),
+            ("api", "tasks.js", "router.get('/:id', show)\nfunction show() { return 1 }\nmodule.exports = router\n"),
+        ]);
+        let names = NameIndex::new(&c);
+        let graph = build_graph(&c, &names);
+        let mut eps = detect(&c, &graph, &names, &[]);
+        crate::graph::routes::apply_mounts(&c, &names, &mut eps);
+        let mut state = State::new();
+        sync_units(&mut state, &c);
+        state.entries.insert("tasks".into(), Entry { slug: "tasks".into(), ..Entry::default() });
+        for unit in state.units.values_mut().filter(|u| u.path == "tasks.js") {
+            unit.entry = Some("tasks".into());
+        }
+
+        assemble(&mut state, &AssembleInput { corpus: &c, graph: &graph, entry_points: &eps, matches: &[], dates: &HashMap::new() });
+
+        let tasks = &state.entries["tasks"];
+        assert_eq!(tasks.entry_points, vec!["GET /:id"]);
+        assert_eq!(tasks.full_routes["GET /:id"], vec!["GET /v1/tasks/:id", "GET /v2/tasks/:id"]);
+    }
+
+    #[test]
+    fn an_entry_saved_before_full_routes_loads() {
+        let entry: Entry = serde_json::from_value(serde_json::json!({
+            "slug": "a", "name": "A", "kind": null, "sources": [], "what_it_does": null, "how_it_works": null,
+            "doc": "written", "error": null, "entry_points": ["GET /x"], "uses": [], "used_by": [], "flags": [],
+            "test_files": [], "last_changed": null, "deprecated": []
+        }))
+        .unwrap();
+
+        assert!(entry.full_routes.is_empty());
     }
 }

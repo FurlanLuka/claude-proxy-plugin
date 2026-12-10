@@ -105,7 +105,29 @@ Add `entry_points` when the coverage numbers show a large unclaimed cluster that
 claude mcp add --transport http crew-docs http://docs-box.your-tailnet.ts.net:4777/mcp
 ```
 
-It has two tools. `search_docs` finds docs by words: in the title, in the plain summary, and in the body, including function names. It returns each match's path, kind, summary and a snippet. `read_doc` returns one doc: `overview.md`, or a path from a search. Search reads the Markdown on each request, and every search is logged with its query and result count.
+It has two tools. `search_docs` finds written docs (features, systems, product areas and the overview) with the same search as the API below, and returns each match's path, kind, summary and the passage that matched. `read_doc` returns one doc: `overview.md`, or a path from a search. Every search is logged with its query and result count.
+
+## Search API
+
+`crew-docs serve` and `crew-docs view` also answer JSON for a search page. Everything comes from `state.json`, through an index that is rebuilt when the file changes (checked at most once a second). Draft entries, whose boundaries are still the script's, never appear.
+
+- `GET /search?q=&area=&kind=docs|routes|functions|files&limit=&offset=&as_typed=1` returns the results for one kind, best first. It also returns counts for all four kinds, the doc count per area, and the terms actually searched. A doc result names the passage that matched best: the section (`what`, `how_it_works` or `technical`), its heading and part number, and a snippet. It also gives the best matching route, function or file line, with how many more matched. A route, function or file result lists the docs it belongs to. Every function the scan found is listed, including code no doc claims.
+- `GET /docs/:id` returns one feature or system in full. The walkthrough and technical details also come split into parts the same way search splits them, so a part number from a search opens the right part. It also lists entry points with their full paths, files, tests, and connections both ways with call counts and the names called.
+- `GET /areas` and `GET /areas/:id` return product areas with their summaries and groups, and each entry's one-line description. Entries with no area are listed under `other`.
+- `GET /meta` returns the repos, the counts and a few example searches.
+
+How a query is read:
+- Every word must match. If no doc has them all, the docs with some of them come back and `match` says `some`.
+- Question words are dropped ("how do admins resend invitations" searches admins, resend and invitations).
+- Word forms meet: resend, resends and resending match each other.
+- A word found nowhere is corrected to the map's most common word one or two typos away. `corrected` says so, and `as_typed=1` turns this off.
+- Identifiers match their words: "onboarding key" finds `onboardingKey`.
+- Quoted phrases match exactly.
+- Results rank by where the words appear: the name, then the description, routes, functions, the walkthrough, files and technical text. Whole words and the words together rank higher.
+
+Routes are listed as a client calls them, with the prefixes of the routers they are mounted under (`GET /v1/tasks/:id` for a router's `GET /:id`). Maps scanned before this version list them as the route file writes them until their next scan.
+
+Errors come back as JSON: 404 when there is no map or no such doc, 409 for a map from another crew-docs version, and 400 for a bad query.
 
 ## What ends up on disk
 

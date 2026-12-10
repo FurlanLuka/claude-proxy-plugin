@@ -54,6 +54,12 @@ pub mod pipeline {
     pub mod write;
 }
 
+pub mod search {
+    pub mod index;
+    pub mod query;
+    pub mod rank;
+}
+
 pub mod serve {
     pub mod next;
     pub mod publish;
@@ -62,8 +68,8 @@ pub mod serve {
 }
 
 pub mod view {
+    pub mod api;
     pub mod mcp;
-    pub mod search;
     pub mod server;
 }
 

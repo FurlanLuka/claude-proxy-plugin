@@ -137,6 +137,11 @@ pub struct Entry {
     pub doc: DocStatus,
     pub error: Option<String>,
     pub entry_points: Vec<String>,
+    /// Each route entry point, by its label in `entry_points`, as a client calls it: with the prefixes
+    /// of every router it is mounted under (`GET /:id` → "GET /v1/tasks/:id"). Maps scanned before this
+    /// was kept have none.
+    #[serde(default)]
+    pub full_routes: BTreeMap<String, Vec<String>>,
     pub uses: Vec<String>,
     pub used_by: Vec<String>,
     /// How this entry uses each entry in `uses`: how many calls go there and what they call most.
