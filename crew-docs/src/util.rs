@@ -60,6 +60,9 @@ pub fn slugify(text: &str) -> String {
     }
 }
 
+/// Milliseconds in a UTC day.
+pub const DAY_MS: u64 = 86_400_000;
+
 pub fn today() -> String {
     let secs = SystemTime::now()
         .duration_since(UNIX_EPOCH)

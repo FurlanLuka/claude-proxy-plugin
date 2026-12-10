@@ -1,5 +1,5 @@
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
@@ -235,9 +235,13 @@ fn git_remote(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
         .arg(dir)
         .args(args)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
+        .stdin(Stdio::null());
+
+    // Output goes to files, not pipes: a helper git starts (an SSH connection kept open for reuse) can
+    // outlive git and would hold a pipe open past the deadline.
+    let mut stdout = tempfile::tempfile().context("creating a file for git's output")?;
+    let mut stderr = tempfile::tempfile().context("creating a file for git's errors")?;
+    command.stdout(stdout.try_clone()?).stderr(stderr.try_clone()?);
 
     // SSH asks on the terminal for an unknown host or a key passphrase; batch mode fails instead. A
     // command the operator set (a deploy key) is left alone.
@@ -246,18 +250,7 @@ fn git_remote(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
     }
 
     let mut child = command.spawn().with_context(|| format!("running git {}", args.join(" ")))?;
-    let mut stdout = child.stdout.take().context("git stdout")?;
-    let mut stderr = child.stderr.take().context("git stderr")?;
-    let out = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stdout.read_to_string(&mut text);
-        text
-    });
-    let err = std::thread::spawn(move || {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text);
-        text
-    });
+    drop(command);
     let deadline = Instant::now() + timeout;
 
     let status = loop {
@@ -273,8 +266,12 @@ fn git_remote(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
 
         std::thread::sleep(Duration::from_millis(50));
     };
-    let out = out.join().unwrap_or_default();
-    let err = err.join().unwrap_or_default();
+    let mut out = String::new();
+    let mut err = String::new();
+    stdout.seek(SeekFrom::Start(0))?;
+    stdout.read_to_string(&mut out)?;
+    stderr.seek(SeekFrom::Start(0))?;
+    stderr.read_to_string(&mut err)?;
 
     if !status.success() {
         bail!("git {} failed in {}: {}", args.join(" "), dir.display(), err.trim());
@@ -326,12 +323,13 @@ pub fn has_changes(root: &Path, path: &str) -> Result<bool> {
 }
 
 /// Commits everything under `path` and nothing else, so a map inside a bigger repo never takes along
-/// someone's other changes.
+/// someone's other changes. That repo's hooks are skipped: one that waits for input would stall the
+/// server.
 pub fn commit_path(root: &Path, path: &str, message: &str) -> Result<()> {
     git(root, &["add", "--all", "--", path])?;
 
     let mut args: Vec<&str> = COMMIT_IDENTITY.to_vec();
-    args.extend(["commit", "--quiet", "-m", message, "--", path]);
+    args.extend(["commit", "--quiet", "--no-verify", "-m", message, "--", path]);
     git(root, &args)?;
 
     Ok(())
@@ -451,5 +449,19 @@ mod tests {
         assert!(last_change_dates(dir.path(), &second)
             .unwrap()
             .contains_key("src/moved.py"));
+    }
+
+    #[test]
+    fn a_remote_call_that_hangs_is_stopped_at_its_deadline() {
+        let dir = tempfile::tempdir().unwrap();
+        init_repo(dir.path(), "main", &[("a.txt", "a\n")]);
+        let started = Instant::now();
+
+        let error = git_remote(dir.path(), &["-c", "protocol.ext.allow=always", "ls-remote", "ext::sh -c sleep% 10"], Duration::from_millis(300))
+            .unwrap_err()
+            .to_string();
+
+        assert!(error.contains("took longer"), "{error}");
+        assert!(started.elapsed() < Duration::from_secs(5));
     }
 }

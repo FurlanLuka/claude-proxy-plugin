@@ -1,6 +1,6 @@
 use std::io::Read;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
@@ -19,7 +19,7 @@ const APP_CSS: &str = include_str!("assets/app.css");
 /// Tries this many ports after the requested one before giving up.
 const PORT_TRIES: u16 = 20;
 /// Largest MCP message read. A search or a read is a few hundred bytes.
-const MAX_BODY: u64 = 1 << 20;
+const MAX_BODY: u64 = 64 * 1024;
 
 /// The view: a few static files plus the map's `state.json`, read from disk on every request, so the
 /// view shows whatever the pipeline last saved and holds no state of its own. Also the map's MCP
@@ -54,7 +54,8 @@ impl View {
     pub fn serve(output: PathBuf, listen: SocketAddr, hosts: &[String], status: SharedStatus) -> Result<Self> {
         let server = Server::http(listen).map_err(|e| anyhow::anyhow!("listening on {listen}: {e}"))?;
         let port = server.server_addr().to_ip().expect("bound to an IP address").port();
-        let mut allowed = vec![format!("{}:{port}", listen.ip()), format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+        let bound = SocketAddr::new(listen.ip(), port);
+        let mut allowed = vec![bound.to_string(), format!("127.0.0.1:{port}"), format!("localhost:{port}")];
 
         for host in hosts {
             allowed.push(host.clone());
@@ -146,7 +147,9 @@ fn plain(status: u16, text: &str) -> Reply {
 fn respond(mut request: Request, site: &Site) {
     let path = request.url().split('?').next().unwrap_or("").to_string();
     let (status, content_type, body): Reply = if !host_allowed(&request, site) {
-        plain(403, "forbidden")
+        let host = header_value(&request, "Host").unwrap_or("").to_string();
+        warn!(host, "refused a request for a host name not in server.hosts");
+        plain(403, &format!("unknown host {host:?}: add it to \"server\": {{ \"hosts\": [...] }} in crew-docs.json"))
     } else if path == "/mcp" {
         answer_mcp(&mut request, site)
     } else if request.method() != &Method::Get {
@@ -203,7 +206,7 @@ fn answer_mcp(request: &mut Request, site: &Site) -> Reply {
         return plain(413, "message too large");
     }
 
-    match mcp::handle(Path::new(&site.output), &body) {
+    match mcp::handle(&site.output, &body) {
         Some(reply) => (200, "application/json", serde_json::to_vec(&reply).unwrap_or_default()),
         None => (202, "application/json", Vec::new()),
     }
@@ -268,7 +271,7 @@ mod tests {
         (status, body)
     }
 
-    fn served(dir: &Path, hosts: &[String]) -> (View, SharedStatus) {
+    fn served(dir: &std::path::Path, hosts: &[String]) -> (View, SharedStatus) {
         let status = status::shared(crate::serve::status::ServerStatus { month: "2026-12".into(), budget_dollars: 40.0, ..Default::default() });
         let view = View::serve(dir.to_path_buf(), "127.0.0.1:0".parse().unwrap(), hosts, status.clone()).unwrap();
         (view, status)
@@ -288,7 +291,9 @@ mod tests {
 
         assert_eq!(post(port, "/mcp", &format!("docs.tail.ts.net:{port}"), None, LIST_TOOLS).0, 200);
         assert_eq!(post(port, "/mcp", "docs.tail.ts.net", None, LIST_TOOLS).0, 200);
-        assert_eq!(post(port, "/mcp", "evil.example", None, LIST_TOOLS).0, 403);
+        let (refused, hint) = post(port, "/mcp", "evil.example", None, LIST_TOOLS);
+        assert_eq!(refused, 403);
+        assert!(hint.contains("server") && hint.contains("hosts"), "{hint}");
     }
 
     #[test]
@@ -333,6 +338,22 @@ mod tests {
 
         let local = View::start(dir.path().to_path_buf(), 0).unwrap();
         assert_eq!(get(local.port(), "/server.json", &format!("127.0.0.1:{}", local.port())).0, 404);
+    }
+
+    #[test]
+    fn an_ipv6_listen_address_is_reachable_by_its_bracketed_host() {
+        let dir = tempfile::tempdir().unwrap();
+        let status = status::shared(Default::default());
+        let Ok(view) = View::serve(dir.path().to_path_buf(), "[::1]:0".parse().unwrap(), &[], status) else {
+            return; // no IPv6 loopback on this machine
+        };
+        let port = view.port();
+        let mut stream = TcpStream::connect(("::1", port)).unwrap();
+        write!(stream, "GET /server.json HTTP/1.1\r\nHost: [::1]:{port}\r\nConnection: close\r\n\r\n").unwrap();
+        let mut raw = String::new();
+        stream.read_to_string(&mut raw).unwrap();
+
+        assert!(raw.starts_with("HTTP/1.1 200"), "{raw}");
     }
 
     #[test]

@@ -8,13 +8,35 @@ use std::process::Command;
 
 use common::*;
 use crew_docs::git::test_support::{commit_files, init_repo, run};
+use crew_docs::map::model::DocStatus;
 use crew_docs::map::store;
-use crew_docs::serve::run::{self as serve, Checked, Server, DAY_MS};
+use crew_docs::serve::run::{self as serve, Checked, Server};
+use crew_docs::util::DAY_MS;
 use crew_docs::testing::ScriptedLlm;
 use crew_docs::util::now_ms;
+use crew_docs::agents::llm::{LlmError, Task};
+use crew_docs::testing::Failure;
 use crew_docs::view::server::View;
 
 const MINUTE_MS: u64 = 60_000;
+
+/// Noon UTC on the 10th of this month: checks a few minutes apart never straddle a month's end, and
+/// spend the scans record under today's date falls in the same month.
+fn mid_month() -> u64 {
+    let now = now_ms();
+    let day_of_month: u64 = crew_docs::util::civil_date(now / DAY_MS)[8..].parse().unwrap();
+
+    (now / DAY_MS - (day_of_month - 1) + 9) * DAY_MS + 12 * 60 * MINUTE_MS
+}
+
+/// Leaves `left` dollars of `budget` in the month of `at`.
+fn spend_down_to(map: &Path, at: u64, budget: f64, left: f64) {
+    let mut state = store::load(map).unwrap().unwrap();
+    let day = crew_docs::util::civil_date(at / DAY_MS);
+    let spent = state.month_spend(&day[..7]);
+    state.add_calls(&day, 0, 0, budget - spent - left, 1);
+    store::save_state(map, &state).unwrap();
+}
 
 /// A working repo the test commits in, the bare "remote" it pushes to, and a server folder whose
 /// config points at the remote.
@@ -50,8 +72,8 @@ impl Team {
     }
 
     fn server<'a>(&self, llm: &'a ScriptedLlm) -> Server<'a> {
-        let (config, budget) = serve::prepare(&self.server_dir(), None).unwrap();
-        Server::new(config, budget, llm)
+        let budget = crew_docs::config::check_serve(&self.server_dir(), None).unwrap();
+        Server::new(serve::prepare(&self.server_dir(), None).unwrap(), budget, llm)
     }
 
     /// Commits in the working repo and pushes to the remote.
@@ -82,14 +104,16 @@ fn the_first_check_clones_maps_and_commits_then_quiet_checks_do_nothing() {
     let llm = fake();
     let mut server = team.server(&llm);
     let head = git_out(&team.dir.path().join("work"), &["rev-parse", "HEAD"]);
-    let now = now_ms();
+    let now = mid_month();
 
     let first = server.check(now);
 
     assert!(matches!(first, Checked::Ran { written, failed: 0 } if written > 0), "{first:?}");
     assert!(team.server_dir().join("repos/api").exists());
     assert_eq!(team.map_log(), vec![format!("Update docs: api@{}", short(&head))]);
-    assert!(git_out(&team.map(), &["ls-tree", "-r", "--name-only", "HEAD"]).contains("state.json"));
+    let committed = git_out(&team.map(), &["ls-tree", "-r", "--name-only", "HEAD"]);
+    assert!(committed.contains("state.json"));
+    assert!(!committed.contains("crew-docs.log") && !committed.contains(".crew-docs.lock"), "{committed}");
 
     llm.clear_calls();
     let quiet = server.check(now + 5 * MINUTE_MS);
@@ -105,7 +129,7 @@ fn a_new_commit_on_the_remote_is_caught_up_and_committed() {
     let team = Team::new(50.0);
     let llm = fake();
     let mut server = team.server(&llm);
-    let now = now_ms();
+    let now = mid_month();
     server.check(now);
     let before = std::fs::read_to_string(team.map().join("state.json")).unwrap();
 
@@ -125,7 +149,7 @@ fn work_left_uncommitted_is_saved_without_a_run() {
     let team = Team::new(50.0);
     let llm = fake();
     let mut server = team.server(&llm);
-    let now = now_ms();
+    let now = mid_month();
     server.check(now);
     // As if the process died between writing a doc and committing it.
     std::fs::write(team.map().join("overview.md"), "# Map overview\n\nwritten just before a crash\n").unwrap();
@@ -143,14 +167,11 @@ fn a_spent_budget_pauses_until_next_month() {
     let team = Team::new(5.0);
     let llm = fake();
     let mut server = team.server(&llm);
-    let now = now_ms();
+    let now = mid_month();
     server.check(now);
 
     // Someone spent nearly all of this month's budget.
-    let mut state = store::load(&team.map()).unwrap().unwrap();
-    let today = crew_docs::util::civil_date(now / DAY_MS);
-    state.add_tokens(&today, 0, 0, 5.0 - state.month_spend(&today[..7]) - 0.000_1);
-    store::save_state(&team.map(), &state).unwrap();
+    spend_down_to(&team.map(), now, 5.0, 0.000_1);
     team.push(&[("export.js", "function exportCsv() { toCsv(); audit() }\nfunction toCsv() { return 'a' }\nfunction audit() { return 2 }\n")]);
     llm.clear_calls();
 
@@ -176,24 +197,84 @@ fn a_spent_budget_pauses_until_next_month() {
 }
 
 #[test]
+fn docs_held_back_by_the_budget_are_written_next_month_with_no_new_code() {
+    let team = Team::new(5.0);
+    let llm = fake();
+    let mut server = team.server(&llm);
+    let now = mid_month();
+    server.check(now);
+
+    // The boundaries already cover the head; only a doc is left, as when writing was refused after
+    // the boundaries were drawn.
+    let mut state = store::load(&team.map()).unwrap().unwrap();
+    let slug = state.entries.keys().next().unwrap().clone();
+    state.entries.get_mut(&slug).unwrap().doc = DocStatus::Pending;
+    store::save_state(&team.map(), &state).unwrap();
+    spend_down_to(&team.map(), now, 5.0, 0.000_1);
+    let covered = state.sources[0].last_commit.clone();
+    llm.clear_calls();
+
+    assert_eq!(server.check(now + 5 * MINUTE_MS), Checked::Paused);
+    assert!(llm.calls().is_empty());
+    assert_eq!(store::load(&team.map()).unwrap().unwrap().sources[0].last_commit, covered);
+
+    let resumed = server.check(now + 32 * DAY_MS);
+
+    assert!(matches!(resumed, Checked::Ran { written, .. } if written >= 1), "{resumed:?}");
+    assert_eq!(store::load(&team.map()).unwrap().unwrap().entries[&slug].doc, DocStatus::Written);
+}
+
+#[test]
+fn a_doc_the_model_always_fails_is_not_paid_for_every_check() {
+    let team = Team::new(50.0);
+    let llm = fake();
+    let mut server = team.server(&llm);
+    let now = mid_month();
+    server.check(now);
+
+    let mut state = store::load(&team.map()).unwrap().unwrap();
+    let slug = state.entries.keys().next().unwrap().clone();
+    state.entries.get_mut(&slug).unwrap().doc = DocStatus::Failed;
+    store::save_state(&team.map(), &state).unwrap();
+    let refusals = || vec![Failure::Error(LlmError::Refused("no".into())); 20];
+    llm.fail(Task::Writer, &slug, refusals());
+    llm.fail(Task::SmallWriter, &slug, refusals());
+    llm.clear_calls();
+
+    // The last run made progress, so the leftover gets one more try.
+    let retried = server.check(now + 5 * MINUTE_MS);
+    assert_eq!(retried, Checked::Ran { written: 0, failed: 1 });
+    assert!(!llm.calls().is_empty());
+
+    llm.clear_calls();
+    assert_eq!(server.check(now + 10 * MINUTE_MS), Checked::Skipped);
+    assert_eq!(server.check(now + 6 * 60 * MINUTE_MS), Checked::Skipped);
+    assert!(llm.calls().is_empty(), "no paid retry within the day");
+
+    let next_day = server.check(now + DAY_MS + 10 * MINUTE_MS);
+    assert!(matches!(next_day, Checked::Ran { .. }), "{next_day:?}");
+    assert!(!llm.calls().is_empty());
+}
+
+#[test]
 fn an_unreachable_remote_is_reported_and_the_next_check_recovers() {
     let team = Team::new(50.0);
     let llm = fake();
     let mut server = team.server(&llm);
-    let now = now_ms();
+    let now = mid_month();
     server.check(now);
     let remote = team.dir.path().join("api.git");
     let parked = team.dir.path().join("parked.git");
     std::fs::rename(&remote, &parked).unwrap();
 
     assert_eq!(server.check(now + 5 * MINUTE_MS), Checked::FetchFailed);
-    assert!(server.status().lock().unwrap().last_error.as_deref().is_some_and(|e| e.contains("fetching api")));
+    assert!(server.status().lock().unwrap().fetch_error.as_deref().is_some_and(|e| e.contains("fetching api")));
 
     std::fs::rename(&parked, &remote).unwrap();
     team.push(&[("export.js", "function exportCsv() { return 3 }\n")]);
 
     assert!(matches!(server.check(now + 10 * MINUTE_MS), Checked::Ran { .. }));
-    assert!(server.status().lock().unwrap().last_error.is_none());
+    assert!(server.status().lock().unwrap().fetch_error.is_none());
 }
 
 #[test]
@@ -201,7 +282,7 @@ fn a_force_pushed_branch_is_followed() {
     let team = Team::new(50.0);
     let llm = fake();
     let mut server = team.server(&llm);
-    let now = now_ms();
+    let now = mid_month();
     team.push(&[("export.js", "function exportCsv() { return 1 }\n")]);
     server.check(now);
 
@@ -220,7 +301,7 @@ fn the_map_is_pushed_to_its_remote() {
     let team = Team::new(50.0);
     let llm = fake();
     let mut server = team.server(&llm);
-    let now = now_ms();
+    let now = mid_month();
     server.check(now);
     run(team.dir.path(), &["init", "-q", "--bare", "docs.git"]);
     run(&team.map(), &["remote", "add", "origin", &team.dir.path().join("docs.git").to_string_lossy()]);

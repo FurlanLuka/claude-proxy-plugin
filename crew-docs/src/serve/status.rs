@@ -19,7 +19,10 @@ pub struct ServerStatus {
     /// One plain sentence on what the last check did.
     pub last_result: String,
     pub last_error: Option<String>,
+    /// Sources that could not be fetched at the last check; the others still update.
+    pub fetch_error: Option<String>,
     pub paused: Option<Paused>,
+    pub commit_error: Option<String>,
     pub push_error: Option<String>,
     /// Map commits the docs remote does not have yet.
     pub unpushed: u64,

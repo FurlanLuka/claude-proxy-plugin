@@ -145,9 +145,9 @@ pub struct Config {
 }
 
 pub const DEFAULT_PORT: u16 = 4777;
-pub const DEFAULT_CHECK_MINUTES: u64 = 5;
+const DEFAULT_CHECK_MINUTES: u64 = 5;
 /// Clones for sources given only a `url` go here, next to the config.
-pub const CLONES_FOLDER: &str = "repos";
+const CLONES_FOLDER: &str = "repos";
 
 /// Model calls that run side by side when the config does not say. Calls wait on the model, not on
 /// this machine; a rate limit is retried with a pause.
@@ -168,29 +168,44 @@ pub fn load(cwd: &Path, explicit: Option<&Path>) -> Result<Config> {
 /// exist.
 pub fn clone_targets(cwd: &Path, explicit: Option<&Path>) -> Result<Vec<CloneTarget>> {
     let Some((raw, base)) = read_raw(cwd, explicit)? else { return Ok(Vec::new()) };
-    let mut targets = Vec::new();
+    let mut targets: Vec<CloneTarget> = Vec::new();
 
     for source in &raw.sources {
         let Some(url) = &source.url else { continue };
         check_url(url)?;
+        let target = CloneTarget { name: source_name(source, None), url: url.clone(), path: source_path(source, &base)? };
 
-        targets.push(CloneTarget { name: source_name(source, None), url: url.clone(), path: source_path(source, &base)? });
+        if let Some(other) = targets.iter().find(|t| t.path == target.path) {
+            bail!("sources {} and {} would share the clone {}; give them distinct names", other.name, target.name, target.path.display());
+        }
+
+        targets.push(target);
     }
 
     Ok(targets)
 }
 
-/// What `serve` needs beyond a scan: a budget, and a url for every source, because it moves the local
-/// branch of each clone to the remote's and must never do that to someone's own checkout.
-pub fn check_serve(config: &Config) -> Result<f64> {
-    if let Some(source) = config.sources.iter().find(|s| s.url.is_none()) {
-        bail!(
-            "source {} has no \"url\": serve keeps its own clones and fetches them, so give every source the repo's url",
-            source.name
-        );
+/// What `serve` needs beyond a scan, checked from the config file before anything is cloned: a budget,
+/// and every source given only as a `url`. The server moves each clone's local branch to the remote's,
+/// so it must own the clone: a `path` could point at someone's own checkout. Returns the budget.
+pub fn check_serve(cwd: &Path, explicit: Option<&Path>) -> Result<f64> {
+    let Some((raw, _)) = read_raw(cwd, explicit)? else {
+        bail!("serve needs a {CONFIG_FILE} in this folder (or --config) listing each source's url");
+    };
+
+    for source in &raw.sources {
+        let name = source_name(source, None);
+
+        if source.url.is_none() {
+            bail!("source {name} has no \"url\": serve keeps its own clones and fetches them, so give every source the repo's url");
+        }
+
+        if source.path.is_some() {
+            bail!("source {name} has a \"path\": serve clones into {CLONES_FOLDER}/ itself and moves the clone's branch on every fetch, so it never uses a checkout someone works in. Remove \"path\"");
+        }
     }
 
-    match config.server.monthly_budget {
+    match raw.server.and_then(|s| s.monthly_budget_dollars) {
         Some(budget) => Ok(budget),
         None => bail!("serve spends without anyone watching: set \"server\": {{ \"monthly_budget_dollars\": … }} in {CONFIG_FILE}"),
     }
@@ -513,7 +528,7 @@ mod tests {
 
         assert_eq!(config.sources[0].name, "api");
         assert_eq!(config.sources[0].url.as_deref(), Some("git@github.com:acme/api.git"));
-        assert_eq!(check_serve(&config).unwrap(), 50.0);
+        assert_eq!(check_serve(dir.path(), None).unwrap(), 50.0);
     }
 
     #[test]
@@ -531,16 +546,33 @@ mod tests {
     }
 
     #[test]
-    fn serve_needs_a_budget_and_urls() {
+    fn two_sources_cannot_share_a_clone() {
         let dir = tempfile::tempdir().unwrap();
-        init_repo(&dir.path().join("api"), "main", &[("a.py", "x = 1\n")]);
-        write_config(dir.path(), r#"{"sources": [{"path": "api"}], "server": {"monthly_budget_dollars": 10}}"#);
-        let error = check_serve(&load(dir.path(), None).unwrap()).unwrap_err().to_string();
-        assert!(error.contains("no \"url\""), "{error}");
+        write_config(dir.path(), r#"{"sources": [{"url": "git@h:a/one.git", "name": "api.v1"}, {"url": "git@h:b/two.git", "name": "api-v1"}]}"#);
 
-        write_config(dir.path(), r#"{"sources": [{"path": "api", "url": "git@host:acme/api.git"}]}"#);
-        let error = check_serve(&load(dir.path(), None).unwrap()).unwrap_err().to_string();
-        assert!(error.contains("monthly_budget_dollars"), "{error}");
+        let error = clone_targets(dir.path(), None).unwrap_err().to_string();
+
+        assert!(error.contains("share the clone"), "{error}");
+    }
+
+    #[test]
+    fn serve_needs_a_budget_and_sources_it_clones_itself() {
+        let dir = tempfile::tempdir().unwrap();
+        let cases = [
+            (r#"{"sources": [{"path": "api"}], "server": {"monthly_budget_dollars": 10}}"#, "no \"url\""),
+            (r#"{"sources": [{"path": "../work", "url": "git@host:acme/api.git"}], "server": {"monthly_budget_dollars": 10}}"#, "has a \"path\""),
+            (r#"{"sources": [{"url": "git@host:acme/api.git"}]}"#, "monthly_budget_dollars"),
+        ];
+
+        for (json, expected) in cases {
+            write_config(dir.path(), json);
+            let error = check_serve(dir.path(), None).unwrap_err().to_string();
+
+            assert!(error.contains(expected), "{json}: {error}");
+        }
+
+        let empty = tempfile::tempdir().unwrap();
+        assert!(check_serve(empty.path(), None).is_err(), "no config at all");
     }
 
     #[test]

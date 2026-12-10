@@ -187,11 +187,18 @@ fn run(cli: Cli) -> Result<bool> {
             Ok(true)
         }
         Command::Serve { config } => {
-            let (config, budget) = serve::prepare(&cwd, config.as_deref())?;
+            let budget = crew_docs::config::check_serve(&cwd, config.as_deref())?;
             let client = Client::from_env()?;
+            let config = serve::prepare(&cwd, config.as_deref())?;
             logging::init(&config.output)?;
             let mut server = Server::new(config.clone(), budget, &client);
             let view = View::serve(config.output.clone(), config.server.listen, &config.server.hosts, server.status())?;
+
+            if config.server.listen.ip().is_unspecified() {
+                eprintln!(
+                    "warning: listening on every network interface. There is no login: anyone who reaches this machine can read the docs. Prefer the machine's Tailscale address in server.listen"
+                );
+            }
 
             eprintln!(
                 "serving {} (agents: {}mcp), checking {} sources every {} min, budget ${budget:.2} a month (UTC)",

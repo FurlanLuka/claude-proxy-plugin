@@ -391,22 +391,29 @@ function minutesAgo(ms) {
   return minutes === 0 ? "just now" : minutes + " min ago";
 }
 
+function plural(count, word) {
+  return count + " " + word + (count === 1 ? "" : "s");
+}
+
 // One line on what the server is doing, from /server.json; hidden for `crew-docs view`.
 function serverLine(status) {
   const spend = "$" + status.month_spend.toFixed(2) + " of $" + status.budget_dollars.toFixed(2) + " this month (UTC)";
   if (status.paused) {
     return {
       warn: true,
-      text: "Paused: the monthly budget is used up. The next update needs about $" + status.paused.needs.toFixed(2) +
-        ", $" + status.paused.left.toFixed(2) + " is left. Resumes " + status.paused.resumes + " UTC, or restart with a higher limit.",
+      text: "Paused: the next update needs about $" + status.paused.needs.toFixed(2) + " and $" + status.paused.left.toFixed(2) +
+        " is left this month. Resumes " + status.paused.resumes + " UTC, or restart with a higher limit.",
     };
   }
+  if (status.commit_error) return { warn: true, text: "Committing the docs fails: " + status.commit_error };
   if (status.push_error) {
-    return { warn: true, text: "Pushing the docs fails, " + status.unpushed + " commits not pushed: " + status.push_error };
+    return { warn: true, text: "Pushing the docs fails, " + plural(status.unpushed, "commit") + " not pushed: " + status.push_error };
   }
   if (status.last_error) return { warn: true, text: status.last_result + ": " + status.last_error };
-  const checked = status.checking ? "checking now" : status.last_check_ms ? "checked " + minutesAgo(status.last_check_ms) : "starting";
-  return { warn: false, text: "Watching " + status.sources.length + " repos · " + checked + " · " + status.last_result + " · " + spend };
+  if (status.fetch_error) return { warn: true, text: "Some repos could not be fetched, the others still update: " + status.fetch_error };
+  const checked = status.checking ? "checking now" : status.last_check_ms ? "checked " + minutesAgo(status.last_check_ms) : null;
+  const parts = ["Watching " + plural(status.sources.length, "repo"), checked, status.last_result, spend].filter(Boolean);
+  return { warn: false, text: parts.join(" · ") };
 }
 
 async function pollServer() {

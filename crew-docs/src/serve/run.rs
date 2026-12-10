@@ -2,6 +2,7 @@
 //! run left uncommitted, decides whether to run, runs a scan inside the month's budget, commits and
 //! pushes the map, and records what happened for the page. A check never fails the process.
 
+use std::panic::AssertUnwindSafe;
 use std::path::Path;
 
 use anyhow::{Context, Result};
@@ -18,11 +19,11 @@ use crate::pipeline::scan;
 use crate::serve::next::{self, Attempt, Facts, Head, Next};
 use crate::serve::publish::{self, Published};
 use crate::serve::status::{self, Paused, ServerStatus, SharedStatus};
-use crate::util::{civil_date, now_ms};
+use crate::util::{civil_date, now_ms, DAY_MS};
 
-/// Clones every source that has a url and no clone yet, then loads the config and checks it can be
-/// served. Returns the config and the monthly budget.
-pub fn prepare(cwd: &Path, explicit: Option<&Path>) -> Result<(Config, f64)> {
+/// Clones every source that has no clone yet, then loads the config. Run [`config::check_serve`] first:
+/// it refuses a config the server must not act on before anything is cloned.
+pub fn prepare(cwd: &Path, explicit: Option<&Path>) -> Result<Config> {
     for target in config::clone_targets(cwd, explicit)? {
         if target.path.exists() {
             continue;
@@ -33,10 +34,7 @@ pub fn prepare(cwd: &Path, explicit: Option<&Path>) -> Result<(Config, f64)> {
             .with_context(|| format!("cloning source {}", target.name))?;
     }
 
-    let config = config::load(cwd, explicit)?;
-    let budget = config::check_serve(&config)?;
-
-    Ok((config, budget))
+    config::load(cwd, explicit)
 }
 
 pub struct Server<'a> {
@@ -63,7 +61,7 @@ impl<'a> Server<'a> {
         let status = status::shared(ServerStatus {
             sources: config.sources.iter().map(|s| s.name.clone()).collect(),
             budget_dollars: budget,
-            last_result: "starting".into(),
+            last_result: "first check running".into(),
             ..ServerStatus::default()
         });
 
@@ -74,13 +72,27 @@ impl<'a> Server<'a> {
         self.status.clone()
     }
 
-    /// Checks every `check_every`, forever.
+    /// Checks every `check_every`, forever. A check that panics is logged and counted as a failed run;
+    /// the next one starts on time.
     pub fn run_forever(&mut self) -> ! {
         let every = self.config.server.check_every;
 
         loop {
-            let checked = self.check(now_ms());
-            info!(?checked, "check done");
+            let now = now_ms();
+
+            match std::panic::catch_unwind(AssertUnwindSafe(|| self.check(now))) {
+                Ok(checked) => info!(?checked, "check done"),
+                Err(_) => {
+                    error!("a check panicked; trying again at the next one");
+                    self.last_attempt = Some(Attempt { at_ms: now, heads: Vec::new(), failed: true, progress: false });
+                    self.update(|s| {
+                        s.checking = false;
+                        s.last_result = "the last check crashed".into();
+                        s.last_error = Some("see crew-docs.log".into());
+                    });
+                }
+            }
+
             self.update(|s| s.next_check_ms = Some(now_ms() + every.as_millis() as u64));
             std::thread::sleep(every);
         }
@@ -89,6 +101,12 @@ impl<'a> Server<'a> {
     /// One check at `now_ms` (UTC milliseconds), which also decides the budget's month.
     pub fn check(&mut self, now_ms: u64) -> Checked {
         let month = month_of(now_ms);
+
+        if self.paused_in.as_deref().is_some_and(|paused| paused != month) {
+            info!(month, "a new month: the budget pause is over");
+            self.update(|s| s.paused = None);
+        }
+
         self.update(|s| {
             s.checking = true;
             s.month = month.clone();
@@ -106,16 +124,8 @@ impl<'a> Server<'a> {
 
     fn check_inner(&mut self, now_ms: u64, month: &str) -> Checked {
         let heads = match self.fetch() {
-            Ok(heads) => heads,
-            Err(e) => {
-                let message = format!("{e:#}");
-                warn!(error = %message, "fetch failed; trying again at the next check");
-                self.update(|s| {
-                    s.last_result = "could not fetch the repos".into();
-                    s.last_error = Some(message);
-                });
-                return Checked::FetchFailed;
-            }
+            Some(heads) => heads,
+            None => return Checked::FetchFailed,
         };
 
         // A run killed before its commit leaves its work in the folder: save it before anything else.
@@ -147,10 +157,13 @@ impl<'a> Server<'a> {
 
         let reason = match decision {
             Next::Skip => {
-                self.update(|s| {
-                    s.last_result = "nothing new".into();
-                    s.last_error = None;
-                });
+                // A recent failure keeps its message on the page until a run replaces it.
+                if !self.last_attempt.as_ref().is_some_and(|a| a.failed) {
+                    self.update(|s| {
+                        s.last_result = "nothing new".into();
+                        s.last_error = None;
+                    });
+                }
                 return Checked::Skipped;
             }
             Next::Paused => return Checked::Paused,
@@ -159,22 +172,49 @@ impl<'a> Server<'a> {
 
         eprintln!("updating the docs: {reason:?}");
         let checked = self.run_scan(now_ms, month, heads);
-        let message = commit_message(&self.config.output);
+        let message = match checked {
+            Checked::Ran { .. } => commit_message(&self.config.output),
+            _ => "Save docs from an unfinished run".to_string(),
+        };
         self.publish(&message);
 
         checked
     }
 
-    fn fetch(&self) -> Result<Vec<Head>> {
+    /// Every source's head after fetching. A source that cannot be fetched keeps the head its clone
+    /// already has, so the others still update; `None` only when none could be fetched.
+    fn fetch(&mut self) -> Option<Vec<Head>> {
         let mut heads = Vec::new();
+        let mut failures = Vec::new();
 
         for source in &self.config.sources {
-            let commit = git::fetch_branch(&source.path, &source.branch, git::NETWORK_TIMEOUT)
-                .with_context(|| format!("fetching {} ({})", source.name, source.branch))?;
-            heads.push(Head { source: source.name.clone(), commit });
+            let fetched = git::fetch_branch(&source.path, &source.branch, git::NETWORK_TIMEOUT)
+                .with_context(|| format!("fetching {} ({})", source.name, source.branch));
+
+            match fetched {
+                Ok(commit) => heads.push(Head { source: source.name.clone(), commit }),
+                Err(e) => {
+                    warn!(source = %source.name, error = %format!("{e:#}"), "fetch failed; this source keeps its last head");
+                    failures.push(format!("{e:#}"));
+
+                    if let Ok(commit) = git::resolve_commit(&source.path, &source.branch) {
+                        heads.push(Head { source: source.name.clone(), commit });
+                    }
+                }
+            }
         }
 
-        Ok(heads)
+        let fetch_error = (!failures.is_empty()).then(|| failures.join("; "));
+        let all_failed = failures.len() == self.config.sources.len();
+        self.update(|s| {
+            s.fetch_error = fetch_error;
+
+            if all_failed {
+                s.last_result = "could not fetch the repos".into();
+            }
+        });
+
+        (!all_failed).then_some(heads)
     }
 
     fn run_scan(&mut self, now_ms: u64, month: &str, heads: Vec<Head>) -> Checked {
@@ -202,12 +242,12 @@ impl<'a> Server<'a> {
             }
             Err(e) => match e.downcast_ref::<SpendRefused>() {
                 Some(refused) => {
-                    warn!(error = %refused, "paused for the month's budget");
+                    warn!(error = %refused, "paused: the next step does not fit in this month's budget");
                     let paused = Paused { needs: refused.estimate, left: refused.left, resumes: first_of_next_month(now_ms) };
                     self.paused_in = Some(month.to_string());
                     self.last_attempt = Some(Attempt { at_ms: now_ms, heads, failed: false, progress: false });
                     self.update(|s| {
-                        s.last_result = "paused: the month's budget is used up".into();
+                        s.last_result = "paused for the monthly budget".into();
                         s.last_error = None;
                         s.paused = Some(paused);
                     });
@@ -228,17 +268,19 @@ impl<'a> Server<'a> {
     }
 
     fn publish(&mut self, message: &str) {
-        let result = publish::publish(&self.config.output, message, git::NETWORK_TIMEOUT);
-
-        match result {
-            Ok(Published { unpushed, push_error, .. }) => self.update(|s| {
-                s.unpushed = unpushed;
-                s.push_error = push_error;
-            }),
+        match publish::publish(&self.config.output, message, git::NETWORK_TIMEOUT) {
+            Ok(Published { committed, unpushed, push_error }) => {
+                info!(committed, unpushed, push_failed = push_error.is_some(), "published the map");
+                self.update(|s| {
+                    s.commit_error = None;
+                    s.unpushed = unpushed;
+                    s.push_error = push_error;
+                });
+            }
             Err(e) => {
                 let message = format!("{e:#}");
                 error!(error = %message, "committing the map failed");
-                self.update(|s| s.push_error = Some(format!("committing the map failed: {message}")));
+                self.update(|s| s.commit_error = Some(message));
             }
         }
     }
@@ -270,22 +312,17 @@ fn commit_message(output: &Path) -> String {
 
 /// `YYYY-MM` of a UTC moment.
 pub fn month_of(now_ms: u64) -> String {
-    civil_date(now_ms / 86_400_000)[..7].to_string()
+    civil_date(now_ms / DAY_MS)[..7].to_string()
 }
 
+/// The first day of the month after `now_ms`'s: 28 days after the 1st always lands in the same month,
+/// so 32 days after it is always the next one.
 fn first_of_next_month(now_ms: u64) -> String {
-    let month = month_of(now_ms);
-    let year: u32 = month[..4].parse().unwrap_or(1970);
-    let number: u32 = month[5..].parse().unwrap_or(1);
+    let day_of_month: u64 = civil_date(now_ms / DAY_MS)[8..].parse().unwrap_or(1);
+    let first = now_ms / DAY_MS - (day_of_month - 1);
 
-    match number {
-        12 => format!("{}-01-01", year + 1),
-        n => format!("{year}-{:02}-01", n + 1),
-    }
+    format!("{}-01", &civil_date(first + 32)[..7])
 }
-
-/// Days in milliseconds, for tests that move the clock.
-pub const DAY_MS: u64 = 86_400_000;
 
 #[cfg(test)]
 mod tests {
@@ -299,5 +336,8 @@ mod tests {
         assert_eq!(month_of(DEC_10), "2026-12");
         assert_eq!(first_of_next_month(DEC_10), "2027-01-01");
         assert_eq!(first_of_next_month(DEC_10 - 40 * DAY_MS), "2026-11-01");
+        assert_eq!(first_of_next_month(DEC_10 - 9 * DAY_MS - 12 * 3_600_000), "2027-01-01", "the 1st at midnight");
+        assert_eq!(first_of_next_month(DEC_10 - 10 * DAY_MS), "2026-12-01", "from the last day of a 30-day month");
+        assert_eq!(first_of_next_month(DEC_10 - 9 * DAY_MS - 12 * 3_600_000 - 1), "2026-12-01", "one moment before December");
     }
 }

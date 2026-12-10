@@ -399,10 +399,6 @@ impl State {
         self.needs_write(slug) && self.entries.get(slug).is_some_and(|e| !e.provisional)
     }
 
-    pub fn add_tokens(&mut self, day: &str, input: u64, output: u64, dollars: f64) {
-        self.add_calls(day, input, output, dollars, 1);
-    }
-
     pub fn add_calls(&mut self, day: &str, input: u64, output: u64, dollars: f64, calls: u64) {
         let entry = self.tokens.entry(day.to_string()).or_default();
         entry.input += input;
@@ -558,8 +554,8 @@ mod tests {
     #[test]
     fn spend_is_priced_per_call_and_summed_per_month() {
         let mut state = State::new();
-        state.add_tokens("2026-11-30", 1_000, 100, 0.5);
-        state.add_tokens("2026-12-01", 1_000, 100, 1.25);
+        state.add_calls("2026-11-30", 1_000, 100, 0.5, 1);
+        state.add_calls("2026-12-01", 1_000, 100, 1.25, 1);
         state.add_calls("2026-12-09", 2_000, 200, 0.25, 3);
 
         assert_eq!(state.month_spend("2026-12"), 1.5);

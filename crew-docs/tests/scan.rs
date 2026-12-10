@@ -616,3 +616,26 @@ fn areas_get_a_plain_page_that_is_rewritten_only_when_their_entries_text_changes
     assert!(!writer_keys(&llm.calls()).is_empty());
     assert_eq!(area_calls(&llm), 0);
 }
+
+#[test]
+fn with_nothing_left_in_the_budget_even_the_overview_is_not_written() {
+    use crew_docs::pipeline::cost::{CostGate, SpendRefused};
+    use crew_docs::pipeline::run::ScanOptions;
+
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 1);
+    scan(&config, Some(&fake()));
+    let mut state = fixture.state();
+    state.overview_stale = true;
+    crew_docs::map::store::save_state(&fixture.output(), &state).unwrap();
+    let month = &crew_docs::util::today()[..7];
+    let gate = CostGate::budget(state.month_spend(month), month);
+    let llm = fake();
+    let quiet = |_: &str| {};
+
+    let error = crew_docs::pipeline::scan::run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None })
+        .unwrap_err();
+
+    assert!(error.downcast_ref::<SpendRefused>().is_some(), "{error:#}");
+    assert!(!tasks(&llm.calls()).contains(&Task::Overview));
+}

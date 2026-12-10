@@ -7,14 +7,13 @@ use anyhow::Result;
 use tracing::{info, warn};
 
 use crate::agents::lead;
-use crate::agents::llm::{Effort, Llm, LlmError, LlmRequest, Task};
+use crate::agents::llm::{Effort, Llm, LlmError, LlmRequest, Task, Usage};
 use crate::agents::reconcile;
 use crate::config::Config;
 use crate::map::decisions::{self, CandidateInfo};
 use crate::map::model::State;
 use crate::pipeline::cost;
 use crate::pipeline::run::{set_phase, ScanOptions};
-use crate::util::today;
 
 pub fn decide(
     state: &mut State,
@@ -64,7 +63,7 @@ pub fn decide(
         };
 
         for (chunk, answer) in batch.iter().zip(answers) {
-            state.add_tokens(&today(), answer.input, answer.output, cost::call_cost(&config.models.lead, answer.input, answer.output));
+            cost::record_usage(state, &config.models.lead, &Usage { input: answer.input, output: answer.output });
 
             match answer.decision.and_then(|decision| {
                 decisions::settle(&decision, chunk, state, &created)
@@ -120,7 +119,7 @@ fn reconcile(
     };
 
     match llm.call(&request).map_err(anyhow::Error::from).and_then(|response| {
-        state.add_tokens(&today(), response.usage.input, response.usage.output, cost::call_cost(&request.model, response.usage.input, response.usage.output));
+        cost::record_usage(state, &request.model, &response.usage);
         reconcile::parse(response.value).map_err(|e| anyhow::anyhow!(e))
     }) {
         Ok(decided) => {

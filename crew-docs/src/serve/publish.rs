@@ -14,11 +14,13 @@ use crate::git;
 pub struct Published {
     pub committed: bool,
     pub unpushed: u64,
-    /// The push failed; the commits stay local and the next check tries again.
+    /// The push failed or cannot happen; the commits stay local and the next check tries again.
     pub push_error: Option<String>,
 }
 
-/// Commits whatever changed under `output` with `message`, then pushes anything origin lacks.
+/// Commits whatever changed under `output` with `message`, then pushes what origin lacks. Only a map
+/// with a repo of its own is pushed: in a bigger repo the branch also carries its owner's commits,
+/// which are not the server's to publish.
 pub fn publish(output: &Path, message: &str, push_timeout: Duration) -> Result<Published> {
     let (root, path) = repo_of(output)?;
     let mut published = Published::default();
@@ -29,11 +31,14 @@ pub fn publish(output: &Path, message: &str, push_timeout: Duration) -> Result<P
         info!(root = %root.display(), message, "committed the map");
     }
 
-    if !git::has_remote(&root, "origin") {
+    if path != "." || !git::has_remote(&root, "origin") {
         return Ok(published);
     }
 
-    let branch = git::current_branch(&root)?;
+    let Ok(branch) = git::current_branch(&root) else {
+        published.push_error = Some("the map's repo is not on a branch (detached HEAD), so nothing is pushed".into());
+        return Ok(published);
+    };
 
     if git::unpushed(&root, &branch)? > 0 {
         if let Err(error) = git::push(&root, &branch, push_timeout) {
@@ -142,19 +147,25 @@ mod tests {
     }
 
     #[test]
-    fn inside_a_bigger_repo_only_the_map_is_committed() {
+    fn inside_a_bigger_repo_only_the_map_is_committed_and_nothing_is_pushed() {
         let dir = tempfile::tempdir().unwrap();
-        init_repo(dir.path(), "main", &[("crew-docs.json", "{}")]);
+        let elsewhere = tempfile::tempdir().unwrap();
+        let remote = elsewhere.path().join("team.git");
+        run(elsewhere.path(), &["init", "-q", "--bare", "team.git"]);
+        init_repo(dir.path(), "main", &[("crew-docs.json", "{}"), ("wip.txt", "someone's unpushed work\n")]);
+        run(dir.path(), &["remote", "add", "origin", &remote.to_string_lossy()]);
         let map = dir.path().join("map");
         map_files(&map);
         write(dir.path(), "notes.txt", "someone's own work\n");
         write(dir.path(), "crew-docs.json", "{\"edited\": true}");
         run(dir.path(), &["add", "crew-docs.json"]);
 
-        publish(&map, "Update docs", TIMEOUT).unwrap();
+        let published = publish(&map, "Update docs", TIMEOUT).unwrap();
         let last_commit = git_out(dir.path(), &["show", "--name-only", "--format=", "HEAD"]);
 
+        assert!(published.committed);
         assert!(last_commit.lines().all(|f| f.starts_with("map/")), "{last_commit}");
+        assert_eq!(git_out(&remote, &["rev-list", "--all", "--count"]), "0", "nothing of theirs is pushed");
         assert!(git_out(dir.path(), &["status", "--porcelain"]).contains("notes.txt"));
         assert!(git_out(dir.path(), &["diff", "--cached", "--name-only"]).contains("crew-docs.json"));
     }
@@ -187,6 +198,23 @@ mod tests {
 
         assert_eq!((caught_up.push_error, caught_up.unpushed), (None, 0));
         assert_eq!(git_out(&remote, &["rev-parse", &branch]), git_out(&map, &["rev-parse", "HEAD"]));
+    }
+
+    #[test]
+    fn a_map_repo_on_a_detached_head_commits_and_says_why_it_cannot_push() {
+        let dir = tempfile::tempdir().unwrap();
+        run(dir.path(), &["init", "-q", "--bare", "docs.git"]);
+        let map = dir.path().join("map");
+        map_files(&map);
+        publish(&map, "first", TIMEOUT).unwrap();
+        run(&map, &["remote", "add", "origin", &dir.path().join("docs.git").to_string_lossy()]);
+        run(&map, &["checkout", "-q", "--detach"]);
+        write(&map, "overview.md", "# Map overview\n\nchanged\n");
+
+        let published = publish(&map, "second", TIMEOUT).unwrap();
+
+        assert!(published.committed);
+        assert!(published.push_error.unwrap().contains("detached HEAD"));
     }
 
     #[test]

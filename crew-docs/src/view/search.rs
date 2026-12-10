@@ -18,6 +18,8 @@ const SUMMARY_CHARS: usize = 300;
 const SNIPPET_CHARS: usize = 200;
 pub const DEFAULT_LIMIT: usize = 8;
 pub const MAX_LIMIT: usize = 20;
+/// Words of a query that count; a pasted paragraph is cut here so one search cannot tie up the server.
+const MAX_QUERY_WORDS: usize = 32;
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Doc {
@@ -65,7 +67,7 @@ pub fn load_docs(output: &Path) -> Vec<Doc> {
     docs
 }
 
-pub fn parse_doc(path: String, kind: &'static str, text: String) -> Doc {
+fn parse_doc(path: String, kind: &'static str, text: String) -> Doc {
     let title = text.lines().find_map(|l| l.strip_prefix("# ")).unwrap_or(&path).trim().to_string();
     let summary = first_section(&text, &["## What it does", "## Summary"]);
 
@@ -140,6 +142,10 @@ fn query_words(query: &str) -> Vec<String> {
     for word in query.to_lowercase().split(|c: char| !c.is_alphanumeric() && c != '_') {
         if word.chars().count() >= 2 && !words.iter().any(|w| w == word) {
             words.push(word.to_string());
+        }
+
+        if words.len() == MAX_QUERY_WORDS {
+            break;
         }
     }
 
@@ -222,6 +228,14 @@ mod tests {
         let hits = search(&sample(), "email delivery", 10);
 
         assert_eq!(hits[0].path, "systems/mail.md");
+    }
+
+    #[test]
+    fn a_long_query_counts_only_its_first_words() {
+        let words = query_words(&(0..100).map(|i| format!("w{i}")).collect::<Vec<_>>().join(" "));
+
+        assert_eq!(words.len(), MAX_QUERY_WORDS);
+        assert_eq!(words[0], "w0");
     }
 
     #[test]

@@ -499,7 +499,7 @@ fn assign_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Pro
                 return Ok(());
             }
         };
-        state.add_tokens(&today(), response.usage.input, response.usage.output, cost::call_cost(&request.model, response.usage.input, response.usage.output));
+        cost::record_usage(state, &request.model, &response.usage);
 
         match taxonomy::parse(response.value, state) {
             Ok(placed) => {
@@ -583,7 +583,7 @@ fn write_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Prog
 
         for ((slug, name, _, hash, groups), response) in batch.iter().zip(responses) {
             let result = response.map_err(|e| e.to_string()).and_then(|response| {
-                state.add_tokens(&today(), response.usage.input, response.usage.output, cost::call_cost(&config.models.writer, response.usage.input, response.usage.output));
+                cost::record_usage(state, &config.models.writer, &response.usage);
                 area::parse(response.value, &groups.iter().map(String::as_str).collect::<Vec<_>>())
             });
             let area = state.areas.get_mut(slug).expect("area listed above");
@@ -627,7 +627,7 @@ fn overview_request(state: &State, config: &Config) -> LlmRequest {
 fn apply_overview(state: &mut State, model: &str, answer: Result<LlmResponse, LlmError>, progress: Progress) {
     match answer {
         Ok(response) => {
-            state.add_tokens(&today(), response.usage.input, response.usage.output, cost::call_cost(model, response.usage.input, response.usage.output));
+            cost::record_usage(state, model, &response.usage);
 
             match overview::parse(response.value) {
                 Ok(mut written) => {

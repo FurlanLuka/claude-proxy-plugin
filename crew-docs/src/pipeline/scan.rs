@@ -28,7 +28,6 @@ use crate::pipeline::files::FileFilter;
 use crate::pipeline::lock::Lock;
 use crate::pipeline::run::{save, set_phase, Head, Progress, ScanOptions, Snapshot};
 use crate::pipeline::write;
-use crate::util::today;
 
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -109,6 +108,7 @@ fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Resul
     info!(new_units = report.new_units.len(), gone_units = report.gone.len(), "units synced");
 
     if let Some(llm) = options.llm {
+        check_rename_cost(state, config, options, &report)?;
         match_renames(state, llm, config, &snapshot, &report);
     }
 
@@ -162,8 +162,13 @@ fn check_write_cost(state: &State, config: &Config, options: &ScanOptions) -> Re
     }
 
     let lines = pending.iter().map(|slug| state.units_of(slug).map(|u| u64::from(u.lines)).sum::<u64>());
-    let areas = state.areas.len().max(1);
-    let dollars = cost::writer_cost(&config.models, lines) + cost::tail_cost(&config.models, state.entries.len(), areas);
+    let tail = cost::Tail {
+        sort_entries: !pending.is_empty() || state.needs_taxonomy(),
+        entries: state.entries.len(),
+        // A doc written changes its area's page; at most every area is rewritten.
+        areas: if pending.is_empty() { state.areas_needing_write().len() } else { state.areas.len().max(1) },
+    };
+    let dollars = cost::writer_cost(&config.models, lines) + cost::tail_cost(&config.models, &tail);
     let what = match pending.len() {
         0 => "updating product areas and the overview".to_string(),
         n => format!("writing {n} docs"),
@@ -334,6 +339,18 @@ pub fn unit_code(corpus: &Corpus, id: &str) -> String {
         .join("\n")
 }
 
+/// Asks before the rename questions, the first paid step of a catch-up.
+fn check_rename_cost(state: &State, config: &Config, options: &ScanOptions, report: &catchup::SyncReport) -> Result<()> {
+    let Some(gate) = options.gate else { return Ok(()) };
+    let cases = catchup::rename_cases(state, report).len();
+
+    if cases == 0 {
+        return Ok(());
+    }
+
+    gate.check(&format!("checking {cases} entries for renamed code"), cost::rename_cost(&config.models, cases), state)
+}
+
 /// Asks the small model whether code that vanished from an entry reappeared under a new name.
 fn match_renames(state: &mut State, llm: &dyn Llm, config: &Config, snapshot: &Snapshot, report: &catchup::SyncReport) {
     for case in catchup::rename_cases(state, report) {
@@ -350,7 +367,7 @@ fn match_renames(state: &mut State, llm: &dyn Llm, config: &Config, snapshot: &S
 
         match llm.call(&request) {
             Ok(response) => {
-                state.add_tokens(&today(), response.usage.input, response.usage.output, cost::call_cost(&request.model, response.usage.input, response.usage.output));
+                cost::record_usage(state, &request.model, &response.usage);
 
                 match rename::parse(response.value, &case) {
                     Ok(pairs) => {

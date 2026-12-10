@@ -5,9 +5,11 @@ use std::sync::Mutex;
 
 use anyhow::{bail, Result};
 
+use crate::agents::llm::Usage;
 use crate::agents::{lead, writer};
 use crate::config::Models;
 use crate::map::model::State;
+use crate::util::today;
 
 /// Characters per token for code and JSON; on the low side, so token counts come out high.
 const CHARS_PER_TOKEN: f64 = 3.5;
@@ -26,6 +28,12 @@ const TAXONOMY_INPUT_PER_ENTRY: f64 = 400.0;
 const TAXONOMY_OUTPUT_PER_ENTRY: f64 = 80.0;
 const AREA_INPUT_TOKENS: f64 = 6_000.0;
 const AREA_OUTPUT_TOKENS: f64 = 1_500.0;
+/// The join step after a source's boundary parts: one call reading every entry the parts created.
+const RECONCILE_INPUT_TOKENS: f64 = 20_000.0;
+const RECONCILE_OUTPUT_TOKENS: f64 = 4_000.0;
+/// One question to the small model per entry whose code vanished: the old and the new code.
+const RENAME_INPUT_TOKENS: f64 = 6_000.0;
+const RENAME_OUTPUT_TOKENS: f64 = 500.0;
 /// A retry resends the prompt with the errors; about one call in ten needs one.
 const RETRY_FACTOR: f64 = 1.1;
 /// A later estimate this far over what was approved still counts as approved.
@@ -44,18 +52,24 @@ pub fn price(model: &str) -> (f64, f64) {
     }
 }
 
-pub fn dollars(model: &str, input_tokens: f64, output_tokens: f64) -> f64 {
+fn dollars(model: &str, input_tokens: f64, output_tokens: f64) -> f64 {
     let (input, output) = price(model);
     (input_tokens * input + output_tokens * output) / 1_000_000.0
 }
 
-/// Lead calls for `candidates` groups whose prompts add up to `prompt_chars`.
+/// Lead calls for `candidates` groups whose prompts add up to `prompt_chars`, and the join step after.
 pub fn lead_cost(models: &Models, prompt_chars: usize, candidates: usize) -> f64 {
     let chunks = prompt_chars.div_ceil(lead::CHUNK_CHARS).max(1) as f64;
     let input = prompt_chars as f64 / CHARS_PER_TOKEN + chunks * lead::SYSTEM.len() as f64;
     let output = candidates as f64 * LEAD_OUTPUT_PER_CANDIDATE;
+    let reconcile = dollars(&models.lead, RECONCILE_INPUT_TOKENS, RECONCILE_OUTPUT_TOKENS);
 
-    dollars(&models.lead, input, output) * RETRY_FACTOR
+    (dollars(&models.lead, input, output) + reconcile) * RETRY_FACTOR
+}
+
+/// Asking the small model about `cases` entries whose code vanished.
+pub fn rename_cost(models: &Models, cases: usize) -> f64 {
+    cases as f64 * dollars(&models.small, RENAME_INPUT_TOKENS, RENAME_OUTPUT_TOKENS)
 }
 
 /// One writer call per entry, each sized by its lines of code (capped like the real prompt).
@@ -81,15 +95,26 @@ pub fn call_cost(model: &str, input_tokens: u64, output_tokens: u64) -> f64 {
     dollars(model, input_tokens as f64, output_tokens as f64)
 }
 
-/// The writing after the docs: sorting `entries` into areas, `areas` pages, and the overview.
-pub fn tail_cost(models: &Models, entries: usize, areas: usize) -> f64 {
-    let entries = entries as f64;
-    let taxonomy = dollars(
-        &models.lead,
-        TAXONOMY_BASE_TOKENS + entries * TAXONOMY_INPUT_PER_ENTRY,
-        entries * TAXONOMY_OUTPUT_PER_ENTRY,
-    );
-    let pages = areas as f64 * dollars(&models.writer, AREA_INPUT_TOKENS, AREA_OUTPUT_TOKENS);
+/// Records one call's tokens and price under today, where the budget counts them.
+pub fn record_usage(state: &mut State, model: &str, usage: &Usage) {
+    state.add_calls(&today(), usage.input, usage.output, call_cost(model, usage.input, usage.output), 1);
+}
+
+/// What still has to be written after the docs. `sort_entries` when the `entries` need sorting into
+/// areas again; `areas` pages to write; the overview always.
+pub struct Tail {
+    pub sort_entries: bool,
+    pub entries: usize,
+    pub areas: usize,
+}
+
+pub fn tail_cost(models: &Models, tail: &Tail) -> f64 {
+    let entries = tail.entries as f64;
+    let taxonomy = match tail.sort_entries {
+        true => dollars(&models.lead, TAXONOMY_BASE_TOKENS + entries * TAXONOMY_INPUT_PER_ENTRY, entries * TAXONOMY_OUTPUT_PER_ENTRY),
+        false => 0.0,
+    };
+    let pages = tail.areas as f64 * dollars(&models.writer, AREA_INPUT_TOKENS, AREA_OUTPUT_TOKENS);
 
     (taxonomy + pages) * RETRY_FACTOR + overview_cost(models)
 }
@@ -230,7 +255,7 @@ mod tests {
 
     fn spent(month_day: &str, dollars: f64) -> State {
         let mut state = State::new();
-        state.add_tokens(month_day, 1_000, 1_000, dollars);
+        state.add_calls(month_day, 1_000, 1_000, dollars, 1);
         state
     }
 
@@ -268,7 +293,7 @@ mod tests {
         let mut state = State::new();
 
         gate.check("source one", 0.9, &state).unwrap();
-        state.add_tokens("2026-12-10", 0, 0, 0.9);
+        state.add_calls("2026-12-10", 0, 0, 0.9, 1);
 
         assert!(gate.check("source two", 0.9, &state).is_err());
         assert!(gate.check("tiny", 0.2, &state).is_err());
@@ -283,7 +308,7 @@ mod tests {
         for _ in 0..4 {
             if gate.check("a source", 10.0, &state).is_ok() {
                 approved += 1;
-                state.add_tokens("2026-12-10", 0, 0, 10.0);
+                state.add_calls("2026-12-10", 0, 0, 10.0, 1);
             }
         }
 
@@ -292,11 +317,35 @@ mod tests {
     }
 
     #[test]
-    fn tail_cost_grows_with_entries_and_areas() {
+    fn tail_cost_prices_only_what_is_left() {
+        let models = Models::default();
+        let tail = |sort_entries, entries, areas| tail_cost(&models, &Tail { sort_entries, entries, areas });
+
+        assert!(tail(true, 100, 5) > tail(true, 10, 5));
+        assert_eq!(tail(false, 100, 5), tail(false, 10, 5), "entries cost nothing when they need no sorting");
+        assert!(tail(false, 10, 6) > tail(false, 10, 5));
+        assert_eq!(tail(false, 500, 0), overview_cost(&models));
+    }
+
+    #[test]
+    fn recorded_usage_is_priced_by_its_model() {
+        let mut state = State::new();
+        let usage = Usage { input: 1_000, output: 1_000 };
+
+        record_usage(&mut state, "claude-opus-5-5", &usage);
+        record_usage(&mut state, "claude-opus-5-5", &usage);
+        let day = &state.tokens[&today()];
+
+        assert_eq!((day.input, day.calls), (2_000, 2));
+        assert!((day.dollars - 2.0 * call_cost("claude-opus-5-5", 1_000, 1_000)).abs() < 1e-12);
+    }
+
+    #[test]
+    fn the_join_step_and_renames_are_priced() {
         let models = Models::default();
 
-        assert!(tail_cost(&models, 100, 5) > tail_cost(&models, 10, 5));
-        assert!(tail_cost(&models, 10, 6) > tail_cost(&models, 10, 5));
-        assert!(tail_cost(&models, 0, 0) >= overview_cost(&models));
+        assert!(lead_cost(&models, 0, 0) > 0.0);
+        assert_eq!(rename_cost(&models, 0), 0.0);
+        assert!(rename_cost(&models, 3) > rename_cost(&models, 1));
     }
 }
