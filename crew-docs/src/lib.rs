@@ -69,6 +69,7 @@ pub mod serve {
 
 pub mod view {
     pub mod api;
+    pub mod cache;
     pub mod mcp;
     pub mod server;
 }

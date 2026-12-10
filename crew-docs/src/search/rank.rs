@@ -28,11 +28,12 @@ const SNIPPET_LONGEST_WHOLE: usize = 240;
 const SNIPPET_BEFORE: usize = 80;
 const SNIPPET_CHARS: usize = 230;
 
-pub fn code_weight(kind: CodeKind) -> f64 {
+/// Routes and functions rank above the walkthrough (4); files between it and technical text (3).
+fn code_weight(kind: CodeKind) -> f64 {
     match kind {
         CodeKind::Route => 7.0,
         CodeKind::Function => 5.0,
-        CodeKind::File => 4.0,
+        CodeKind::File => 3.5,
         CodeKind::Test => 2.0,
     }
 }
@@ -268,8 +269,11 @@ pub fn snippet(text: &str, at: usize) -> String {
         from -= 1;
     }
 
+    // Start at a word, but never past the hit itself.
     if from > 0 {
-        from = text[from..].find(' ').map_or(from, |space| from + space + 1);
+        if let Some(space) = text[from..at.max(from)].find(' ') {
+            from += space + 1;
+        }
     }
 
     let mut to = (from + SNIPPET_CHARS).min(text.len());
@@ -333,24 +337,24 @@ pub fn search_code(index: &Index, terms: &[Term], tab: CodeTab, keep: impl Fn(&D
 }
 
 #[cfg(test)]
-pub mod tests {
+mod tests {
     use super::*;
     use crate::map::model::{Area, DocStatus, Entry, EntryKind, State, UnitRecord};
     use std::collections::BTreeMap;
 
-    pub struct Spec<'a> {
-        pub slug: &'a str,
-        pub name: &'a str,
-        pub what: &'a str,
-        pub walk: &'a str,
-        pub how: &'a str,
-        pub routes: &'a [&'a str],
-        pub area: &'a str,
+    struct Spec<'a> {
+        slug: &'a str,
+        name: &'a str,
+        what: &'a str,
+        walk: &'a str,
+        how: &'a str,
+        routes: &'a [&'a str],
+        area: &'a str,
     }
 
-    pub const BLANK: Spec = Spec { slug: "", name: "", what: "", walk: "", how: "", routes: &[], area: "Tasks" };
+    const BLANK: Spec = Spec { slug: "", name: "", what: "", walk: "", how: "", routes: &[], area: "Tasks" };
 
-    pub fn entry(spec: &Spec) -> Entry {
+    fn entry(spec: &Spec) -> Entry {
         Entry {
             slug: spec.slug.into(),
             name: spec.name.into(),
@@ -367,7 +371,7 @@ pub mod tests {
         }
     }
 
-    pub fn unit(slug: Option<&str>, path: &str, name: &str) -> UnitRecord {
+    fn unit(slug: Option<&str>, path: &str, name: &str) -> UnitRecord {
         UnitRecord {
             id: format!("api:{path}#{name}"),
             source: "api".into(),
@@ -382,7 +386,7 @@ pub mod tests {
         }
     }
 
-    pub fn state(specs: &[Spec]) -> State {
+    fn state(specs: &[Spec]) -> State {
         let mut state = State::new();
 
         for spec in specs {
@@ -401,13 +405,14 @@ pub mod tests {
     #[test]
     fn where_a_word_appears_decides_the_order() {
         let mut state = state(&[
+            // Names sort against the expected order, so a tie could not pass for a win.
             Spec { slug: "in-name", name: "Escalation desk", ..BLANK },
-            Spec { slug: "in-what", name: "A", what: "Handles escalation of tickets.", ..BLANK },
-            Spec { slug: "in-route", name: "B", routes: &["POST /escalation"], ..BLANK },
-            Spec { slug: "in-function", name: "C", ..BLANK },
-            Spec { slug: "in-walk", name: "D", walk: "### Steps\n\nThen escalation starts.", ..BLANK },
-            Spec { slug: "in-file", name: "E", ..BLANK },
-            Spec { slug: "in-technical", name: "F", how: "Calls the escalation queue.", ..BLANK },
+            Spec { slug: "in-what", name: "F", what: "Handles escalation of tickets.", ..BLANK },
+            Spec { slug: "in-route", name: "E", routes: &["POST /escalation"], ..BLANK },
+            Spec { slug: "in-function", name: "D", ..BLANK },
+            Spec { slug: "in-walk", name: "C", walk: "### Steps\n\nThen `startEscalation` runs.", ..BLANK },
+            Spec { slug: "in-file", name: "B", ..BLANK },
+            Spec { slug: "in-technical", name: "A", how: "Calls the escalation queue.", ..BLANK },
         ]);
         state.units.insert("f".into(), unit(Some("in-function"), "src/c.ts", "startEscalation"));
         state.units.insert("g".into(), unit(Some("in-file"), "src/escalation.ts", "run"));
@@ -561,5 +566,24 @@ pub mod tests {
         assert!(cut.starts_with("… lead") && cut.ends_with(" …"), "{cut}");
         assert!(cut.contains("needle here"));
         assert_eq!(snippet("short text", 0), "short text");
+
+        let long_path = format!("{} {} needle {}", "lead ".repeat(60), "x".repeat(120), "tail ".repeat(60));
+        let at = long_path.find("needle").unwrap();
+        assert!(snippet(&long_path, at).contains("needle"), "a long word before the hit cannot push it out");
+    }
+
+    #[test]
+    fn a_route_two_entries_serve_is_one_row() {
+        let state = state(&[
+            Spec { slug: "a", name: "A", routes: &["GET /health"], ..BLANK },
+            Spec { slug: "b", name: "B", routes: &["GET /health"], ..BLANK },
+        ]);
+        let index = Index::build(&state);
+        let (terms, _) = prepare(&index, "health", true);
+
+        let routes = search_code(&index, &terms, CodeTab::Routes, |_| true, true);
+
+        assert_eq!(routes.len(), 1);
+        assert_eq!(index.code[routes[0]].docs.len(), 2);
     }
 }

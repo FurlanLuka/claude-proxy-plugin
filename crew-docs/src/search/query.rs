@@ -63,7 +63,8 @@ pub fn parse(query: &str) -> Vec<Term> {
         .map(|b| b.trim_matches(|c| matches!(c, '.' | '\'')).to_string())
         .filter(|b| !b.is_empty())
         .collect();
-    let kept: Vec<&String> = bits.iter().filter(|b| !STOP_WORDS.contains(&b.as_str())).collect();
+    // One letter matches nearly everything as a substring; it says nothing about what is wanted.
+    let kept: Vec<&String> = bits.iter().filter(|b| !STOP_WORDS.contains(&b.as_str()) && b.chars().count() > 1).collect();
     let chosen: Vec<&String> = if kept.is_empty() && terms.is_empty() { bits.iter().collect() } else { kept };
 
     for bit in chosen {
@@ -116,7 +117,7 @@ pub fn words(text: &str) -> String {
 }
 
 /// Whether `a` is within `max` single-letter edits of `b`.
-pub fn within_edits(a: &str, b: &str, max: usize) -> bool {
+fn within_edits(a: &str, b: &str, max: usize) -> bool {
     let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
 
     if a.len().abs_diff(b.len()) > max {
@@ -190,6 +191,12 @@ mod tests {
     #[test]
     fn question_words_are_dropped() {
         assert_eq!(needles("how do admins resend invitations"), vec!["admin", "resend", "invitation"]);
+    }
+
+    #[test]
+    fn single_letters_are_dropped_beside_real_words() {
+        assert_eq!(needles("plan b pricing"), vec!["plan", "pricing"]);
+        assert_eq!(needles("x"), vec!["x"]);
     }
 
     #[test]

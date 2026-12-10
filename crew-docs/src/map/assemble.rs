@@ -237,4 +237,27 @@ mod tests {
 
         assert!(entry.full_routes.is_empty());
     }
+
+    #[test]
+    fn the_same_route_written_by_two_routers_keeps_both_full_paths() {
+        let c = corpus(&[
+            ("api", "app.js", "const tasks = require('./tasks');\nconst users = require('./users');\napp.use('/v1/tasks', tasks);\napp.use('/v1/users', users);\n"),
+            ("api", "tasks.js", "router.get('/:id', showTask)\nfunction showTask() { return 1 }\nmodule.exports = router\n"),
+            ("api", "users.js", "router.get('/:id', showUser)\nfunction showUser() { return 2 }\nmodule.exports = router\n"),
+        ]);
+        let names = NameIndex::new(&c);
+        let graph = build_graph(&c, &names);
+        let mut eps = detect(&c, &graph, &names, &[]);
+        crate::graph::routes::apply_mounts(&c, &names, &mut eps);
+        let mut state = State::new();
+        sync_units(&mut state, &c);
+        state.entries.insert("lookup".into(), Entry { slug: "lookup".into(), ..Entry::default() });
+        for unit in state.units.values_mut().filter(|u| u.path != "app.js") {
+            unit.entry = Some("lookup".into());
+        }
+
+        assemble(&mut state, &AssembleInput { corpus: &c, graph: &graph, entry_points: &eps, matches: &[], dates: &HashMap::new() });
+
+        assert_eq!(state.entries["lookup"].full_routes["GET /:id"], vec!["GET /v1/tasks/:id", "GET /v1/users/:id"]);
+    }
 }

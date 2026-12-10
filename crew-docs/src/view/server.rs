@@ -10,7 +10,8 @@ use tracing::warn;
 
 use crate::map::store;
 use crate::serve::status::{self, SharedStatus};
-use crate::view::api::{self, IndexCache};
+use crate::view::api;
+use crate::view::cache::IndexCache;
 use crate::view::mcp;
 
 const INDEX_HTML: &str = include_str!("assets/index.html");
@@ -44,9 +45,16 @@ struct Site {
 impl View {
     /// Binds 127.0.0.1 on `port` or the next free one; `0` picks any free port.
     pub fn start(output: PathBuf, port: u16) -> Result<Self> {
+        Self::start_with_hosts(output, port, &[])
+    }
+
+    /// Like [`View::start`], also answering to `extra` host names: the name a proxy in front of it
+    /// forwards with (`tailscale serve`), as `server.hosts` lists them.
+    pub fn start_with_hosts(output: PathBuf, port: u16, extra: &[String]) -> Result<Self> {
         let server = bind(port)?;
         let port = server.server_addr().to_ip().expect("bound to an IP address").port();
-        let hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+        let mut hosts = vec![format!("127.0.0.1:{port}"), format!("localhost:{port}")];
+        hosts.extend(extra.iter().cloned());
 
         Ok(Self::spawn(server, Site { output, hosts, status: None, index: IndexCache::default() }))
     }

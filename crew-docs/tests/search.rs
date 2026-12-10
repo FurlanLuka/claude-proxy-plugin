@@ -105,6 +105,7 @@ fn one_doc_comes_whole_with_its_parts_and_connections() {
 fn draft_docs_are_never_served() {
     let (fixture, view) = mapped();
     let reminders = fixture.owner("reminders.js#remindTask");
+    assert_eq!(get(view.port(), &format!("/docs/{reminders}")).0, 200, "served before it became a draft");
     let mut state = fixture.state();
     state.entries.get_mut(&reminders).unwrap().provisional = true;
     store::save_state(&fixture.output(), &state).unwrap();
@@ -151,4 +152,135 @@ fn a_missing_map_or_one_from_another_version_is_said_plainly() {
     std::thread::sleep(std::time::Duration::from_millis(1_100));
     let (status, body) = get(view.port(), "/meta");
     assert_eq!(status, 409, "{body}");
+}
+
+fn post(port: u16, path: &str, body: &str) -> Value {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+    write!(stream, "POST {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+
+    serde_json::from_str(raw.split_once("\r\n\r\n").map(|(_, b)| b).unwrap_or("")).unwrap_or(Value::Null)
+}
+
+/// The task app with its reminders in area Alpha, everything else in Beta except one entry with no area,
+/// and a function no entry claims.
+fn arranged() -> (Fixture, View, String, String) {
+    let fixture = Fixture::task_app();
+    scan(&fixture.config(&["api"], 1), Some(&fake()));
+    let reminders = fixture.owner("reminders.js#remindTask");
+    let export = fixture.owner("export.js#exportCsv");
+    let mut state = fixture.state();
+
+    for entry in state.entries.values_mut() {
+        entry.area = Some(if entry.slug == reminders { "Alpha" } else { "Beta" }.into());
+    }
+
+    state.entries.get_mut(&export).unwrap().area = None;
+    let mut unclaimed = state.units.values().next().unwrap().clone();
+    unclaimed.id = "api:legacy.js#remindLegacyTask".into();
+    unclaimed.name = "remindLegacyTask".into();
+    unclaimed.qualified = "remindLegacyTask".into();
+    unclaimed.path = "legacy.js".into();
+    unclaimed.entry = None;
+    state.units.insert(unclaimed.id.clone(), unclaimed);
+    store::save_state(&fixture.output(), &state).unwrap();
+    let view = View::start(fixture.output(), 0).unwrap();
+
+    (fixture, view, reminders, export)
+}
+
+#[test]
+fn the_area_filter_narrows_results_but_not_the_area_counts() {
+    let (_fixture, view, reminders, _) = arranged();
+
+    let (_, everywhere) = get(view.port(), "/search?q=task");
+    let (_, alpha) = get(view.port(), "/search?q=task&area=alpha");
+    let (_, functions) = get(view.port(), "/search?q=remind&kind=functions");
+    let (_, alpha_functions) = get(view.port(), "/search?q=remind&kind=functions&area=alpha");
+
+    assert!(alpha["results"].as_array().unwrap().iter().all(|r| r["area"]["id"] == "alpha"), "{alpha}");
+    assert_eq!(alpha["results"][0]["id"], reminders.as_str());
+    assert_eq!(alpha["areas"], everywhere["areas"], "per-area counts ignore the filter");
+    assert!(functions["results"].as_array().unwrap().iter().any(|r| r["line"] == "remindLegacyTask" && r["docs"] == serde_json::json!([])));
+    assert!(alpha_functions["results"].as_array().unwrap().iter().all(|r| r["line"] != "remindLegacyTask"), "unclaimed code is in no area");
+}
+
+#[test]
+fn every_word_is_decided_inside_the_chosen_area() {
+    let (_fixture, view, _, _) = arranged();
+
+    // "email" is only in Alpha's reminders; Beta has "task" but not "email".
+    let (_, beta) = get(view.port(), "/search?q=task+email&area=beta");
+
+    if beta["counts"]["docs"].as_u64().unwrap() > 0 {
+        assert_eq!(beta["match"], "some", "{beta}");
+    }
+}
+
+#[test]
+fn entries_without_an_area_are_listed_under_other() {
+    let (_fixture, view, _, export) = arranged();
+
+    let (_, areas) = get(view.port(), "/areas");
+    let (status, other) = get(view.port(), "/areas/other");
+
+    assert!(areas.as_array().unwrap().iter().any(|a| a["id"] == "other"), "{areas}");
+    assert_eq!(status, 200);
+    assert!(other["groups"].as_array().unwrap().iter().flat_map(|g| g["entries"].as_array().unwrap()).any(|e| e["id"] == export.as_str()));
+}
+
+#[test]
+fn paging_and_limits_hold_at_their_edges() {
+    let (_fixture, view) = mapped();
+
+    let (status, far) = get(view.port(), "/search?q=task&kind=functions&offset=18446744073709551615");
+    let (_, capped) = get(view.port(), "/search?q=task&kind=functions&limit=100000");
+    let (_, empty) = get(view.port(), "/search?q=");
+
+    assert_eq!(status, 200, "a huge offset is an empty page, not a crash");
+    assert_eq!(far["results"], serde_json::json!([]));
+    assert_eq!(capped["limit"], 100);
+    assert_eq!((empty["total"].as_u64(), empty["counts"]["docs"].as_u64(), empty["match"].as_str()), (Some(0), Some(0), Some("none")));
+    assert_eq!(get(view.port(), "/meta").0, 200, "the view still answers");
+}
+
+#[test]
+fn a_search_result_opens_the_same_part_of_the_doc() {
+    let (fixture, view) = mapped();
+    let reminders = fixture.owner("reminders.js#remindTask");
+    let mut state = fixture.state();
+    state.entries.get_mut(&reminders).unwrap().walkthrough = Some("Intro.\n\n### Sending\n\nMail goes out.\n\n### Snoozing\n\nA learner snoozes the reminder.".into());
+    store::save_state(&fixture.output(), &state).unwrap();
+    std::thread::sleep(std::time::Duration::from_millis(1_100));
+
+    let (_, search) = get(view.port(), "/search?q=snoozes");
+    let passage = &search["results"][0]["match"]["passage"];
+    let (_, doc) = get(view.port(), &format!("/docs/{reminders}"));
+    let part = doc["walkthrough_parts"].as_array().unwrap().iter().find(|p| p["part"] == passage["part"]).unwrap();
+
+    assert_eq!(passage["section"], "how_it_works");
+    assert_eq!(part["heading"], passage["heading"]);
+    assert_eq!(part["heading"], "Snoozing");
+}
+
+#[test]
+fn agents_search_the_same_index_through_mcp() {
+    let (_fixture, view) = mapped();
+
+    let reply = post(view.port(), "/mcp", r#"{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"search_docs","arguments":{"query":"remind"}}}"#);
+    let text = reply["result"]["content"][0]["text"].as_str().unwrap();
+
+    assert!(text.starts_with("features/") || text.starts_with("systems/"), "{text}");
+}
+
+#[test]
+fn a_foreign_host_cannot_search() {
+    let (_fixture, view) = mapped();
+    let mut stream = TcpStream::connect(("127.0.0.1", view.port())).unwrap();
+    write!(stream, "GET /search?q=task HTTP/1.1\r\nHost: evil.example\r\nConnection: close\r\n\r\n").unwrap();
+    let mut raw = String::new();
+    stream.read_to_string(&mut raw).unwrap();
+
+    assert!(raw.starts_with("HTTP/1.1 403"), "{raw}");
 }

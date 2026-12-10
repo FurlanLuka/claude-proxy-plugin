@@ -4,7 +4,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::map::model::{DocStatus, Entry, EntryKind, State};
+use crate::map::model::{Entry, EntryKind, State};
 use crate::search::query::words;
 use crate::util::slugify;
 
@@ -14,9 +14,9 @@ const OTHER_NAME: &str = "Other";
 
 /// How much a match in each part of a doc counts. With the name and code weights in rank.rs the order
 /// is: name, description, routes, functions, walkthrough, files, technical text.
-pub const WHAT_WEIGHT: f64 = 8.0;
-pub const HOW_WEIGHT: f64 = 4.0;
-pub const TECHNICAL_WEIGHT: f64 = 3.0;
+pub(crate) const WHAT_WEIGHT: f64 = 8.0;
+pub(crate) const HOW_WEIGHT: f64 = 4.0;
+pub(crate) const TECHNICAL_WEIGHT: f64 = 3.0;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DocKind {
@@ -26,7 +26,21 @@ pub enum DocKind {
     Overview,
 }
 
+impl From<EntryKind> for DocKind {
+    fn from(kind: EntryKind) -> Self {
+        match kind {
+            EntryKind::Feature => Self::Feature,
+            EntryKind::System => Self::System,
+        }
+    }
+}
+
 impl DocKind {
+    /// A feature or system: what the search page lists as a doc.
+    pub fn is_entry(self) -> bool {
+        matches!(self, Self::Feature | Self::System)
+    }
+
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Feature => "feature",
@@ -113,7 +127,8 @@ pub struct Doc {
     pub area_name: String,
     pub group: String,
     pub repos: Vec<String>,
-    /// Its doc has been written (an entry); areas and the overview count as written when they have text.
+    /// It has prose to read: an entry with its description, an area with its summary, the overview with
+    /// its summary. A doc waiting to be rewritten keeps its last prose and still counts.
     pub written: bool,
     /// How many entries it uses or is used by, a hint of how central it is.
     pub connections: usize,
@@ -188,21 +203,27 @@ impl Index {
     }
 
     pub fn doc(&self, id: &str) -> Option<&Doc> {
-        self.docs.iter().find(|d| d.id == id && matches!(d.kind, DocKind::Feature | DocKind::System))
+        self.docs.iter().find(|d| d.id == id && d.kind.is_entry())
     }
 
     fn add_code(&mut self, state: &State, entries: &[&Entry], doc_of: &HashMap<&str, usize>) {
         let owner = |slug: Option<&String>| slug.and_then(|s| doc_of.get(s.as_str()).copied());
         let mut files: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
+        // The same route served for two entries is one row naming both.
+        let mut routes: BTreeMap<String, BTreeSet<usize>> = BTreeMap::new();
 
         for (i, entry) in entries.iter().enumerate() {
             for route in route_lines(entry) {
-                self.push_code(CodeLine { kind: CodeKind::Route, low: code_low(&route), line: route, file: None, lines: None, docs: vec![i] });
+                routes.entry(route).or_default().insert(i);
             }
 
             for test in &entry.test_files {
                 self.push_code(CodeLine { kind: CodeKind::Test, low: code_low(test), line: test.clone(), file: None, lines: None, docs: vec![i] });
             }
+        }
+
+        for (route, docs) in routes {
+            self.push_code(CodeLine { kind: CodeKind::Route, low: code_low(&route), line: route, file: None, lines: None, docs: docs.into_iter().collect() });
         }
 
         for unit in state.units.values() {
@@ -271,10 +292,7 @@ impl Index {
 }
 
 fn entry_doc(state: &State, entry: &Entry) -> Doc {
-    let kind = match entry.kind() {
-        EntryKind::System => DocKind::System,
-        _ => DocKind::Feature,
-    };
+    let kind = DocKind::from(entry.kind());
     let (area_id, area_name) = match &entry.area {
         Some(name) => (slugify(name), state.areas.get(&slugify(name)).map_or(name.clone(), |a| a.name.clone())),
         None => (OTHER_AREA.to_string(), OTHER_NAME.to_string()),
@@ -300,7 +318,7 @@ fn entry_doc(state: &State, entry: &Entry) -> Doc {
         area_name,
         group,
         repos: entry.sources.clone(),
-        written: entry.doc == DocStatus::Written,
+        written: entry.what_it_does.as_deref().is_some_and(|w| !w.trim().is_empty()),
         connections: entry.uses.len() + entry.used_by.len(),
         name_low: entry.name.to_lowercase(),
         passages,
@@ -323,9 +341,16 @@ pub fn split_walkthrough(markdown: &str) -> Vec<Part> {
     let mut current = Part { heading: None, part: None, text: String::new() };
     let mut headed = 0;
 
+    let mut in_fence = false;
+
     for line in markdown.lines() {
         let trimmed = line.trim_start();
-        let heading = trimmed.strip_prefix("#### ").or_else(|| trimmed.strip_prefix("### "));
+
+        if trimmed.starts_with("```") {
+            in_fence = !in_fence;
+        }
+
+        let heading = (!in_fence).then(|| trimmed.strip_prefix("#### ").or_else(|| trimmed.strip_prefix("### "))).flatten();
 
         match heading {
             Some(title) => {
@@ -357,13 +382,33 @@ pub fn split_walkthrough(markdown: &str) -> Vec<Part> {
 /// The technical details cut into paragraphs, numbered from 0. A paragraph opening with a short bold
 /// phrase (`**Retries.**`) takes it as its heading.
 pub fn split_technical(markdown: &str) -> Vec<Part> {
-    markdown
-        .split("\n\n")
-        .map(str::trim)
-        .filter(|p| !p.is_empty())
-        .enumerate()
-        .map(|(i, text)| Part { heading: bold_lead(text), part: Some(i), text: text.to_string() })
-        .collect()
+    let mut paragraphs: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut in_fence = false;
+
+    for line in markdown.lines() {
+        if line.trim_start().starts_with("```") {
+            in_fence = !in_fence;
+        }
+
+        // A blank line ends a paragraph, but never inside a code block.
+        if line.trim().is_empty() && !in_fence {
+            if !current.trim().is_empty() {
+                paragraphs.push(current.trim().to_string());
+            }
+
+            current.clear();
+        } else {
+            current.push_str(line);
+            current.push('\n');
+        }
+    }
+
+    if !current.trim().is_empty() {
+        paragraphs.push(current.trim().to_string());
+    }
+
+    paragraphs.into_iter().enumerate().map(|(i, text)| Part { heading: bold_lead(&text), part: Some(i), text }).collect()
 }
 
 fn bold_lead(text: &str) -> Option<String> {
@@ -387,7 +432,7 @@ fn push_passage(passages: &mut Vec<Passage>, section: Section, heading: Option<S
 }
 
 /// Markdown marks dropped and whitespace folded: what a snippet shows.
-pub fn plain(markdown: &str) -> String {
+fn plain(markdown: &str) -> String {
     markdown
         .chars()
         .filter(|c| !matches!(c, '`' | '*' | '#' | '>'))
@@ -421,7 +466,7 @@ fn route_lines(entry: &Entry) -> Vec<String> {
 fn areas_by_size(docs: &[Doc]) -> Vec<AreaInfo> {
     let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
 
-    for doc in docs.iter().filter(|d| matches!(d.kind, DocKind::Feature | DocKind::System)) {
+    for doc in docs.iter().filter(|d| d.kind.is_entry()) {
         *counts.entry((doc.area_id.clone(), doc.area_name.clone())).or_default() += 1;
     }
 
@@ -468,6 +513,16 @@ mod tests {
         assert_eq!(parts[0].heading.as_deref(), Some("Generation routing"));
         assert_eq!(parts[1].heading, None);
         assert_eq!(parts[1].part, Some(1));
+    }
+
+    #[test]
+    fn code_blocks_are_never_cut() {
+        let technical = split_technical("Before.\n\n```\nfoo()\n\nbar()\n```\n   \nAfter.");
+        let walkthrough = split_walkthrough("### Real\n\n```\n### not a heading\n```\n");
+
+        assert_eq!(technical.len(), 3);
+        assert_eq!(technical[1].text, "```\nfoo()\n\nbar()\n```");
+        assert_eq!(walkthrough.len(), 1);
     }
 
     #[test]

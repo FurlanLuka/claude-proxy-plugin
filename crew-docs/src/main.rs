@@ -248,7 +248,7 @@ fn run(cli: Cli) -> Result<bool> {
                 eprintln!("not logging searches: {e:#}");
             }
 
-            let view = View::start(config.output.clone(), port)?;
+            let view = View::start_with_hosts(config.output.clone(), port, &config.server.hosts)?;
             eprintln!("view: {} (Ctrl-C to stop; agents: {}mcp)", view.url(), view.url());
             view.wait();
             Ok(true)

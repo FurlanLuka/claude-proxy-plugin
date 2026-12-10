@@ -3,30 +3,28 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant, SystemTime};
+use std::time::Instant;
 
 use serde::Serialize;
 use serde_json::{json, Value};
 use tracing::info;
 
-use crate::map::model::{EntryKind, State};
-use crate::map::store::{self, OtherVersion};
+use crate::map::model::{Called, Entry, State};
 use crate::search::index::{split_technical, split_walkthrough, CodeKind, Doc, DocKind, Index, Part, OTHER_AREA};
+use crate::search::query::MAX_QUERY_CHARS;
 use crate::search::rank::{self, CodeTab, Matched};
+use crate::view::cache::IndexCache;
 
 const DEFAULT_LIMIT: usize = 20;
 const MAX_LIMIT: usize = 100;
-/// A writing scan saves state.json every few seconds; checking it more often only rebuilds the index
-/// for one doc's change at a time.
-const RECHECK_EVERY: Duration = Duration::from_secs(1);
 const EXAMPLE_FEATURES: usize = 2;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ApiError {
     NoMap,
-    OtherVersion(String),
-    Unreadable(String),
+    /// The map was written by another crew-docs version. Details go to the log, not to callers.
+    OtherVersion,
+    Unreadable,
     BadRequest(String),
     NotFound(String),
 }
@@ -35,88 +33,23 @@ impl ApiError {
     pub fn status(&self) -> u16 {
         match self {
             Self::NoMap | Self::NotFound(_) => 404,
-            Self::OtherVersion(_) => 409,
+            Self::OtherVersion => 409,
             Self::BadRequest(_) => 400,
-            Self::Unreadable(_) => 500,
+            Self::Unreadable => 500,
         }
     }
 
     pub fn message(&self) -> String {
         match self {
             Self::NoMap => "no map yet: run crew-docs scan".into(),
-            Self::OtherVersion(m) | Self::Unreadable(m) | Self::BadRequest(m) | Self::NotFound(m) => m.clone(),
+            Self::OtherVersion => "the map was written by another crew-docs version: run crew-docs scan with this one".into(),
+            Self::Unreadable => "the map cannot be read; crew-docs.log says why".into(),
+            Self::BadRequest(m) | Self::NotFound(m) => m.clone(),
         }
     }
 
     pub fn body(&self) -> Vec<u8> {
         serde_json::to_vec(&json!({ "error": self.message() })).unwrap_or_default()
-    }
-}
-
-/// What tells two versions of state.json apart. An atomic save is a new file, so its inode changes even
-/// when the time and size happen to match.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct Key {
-    modified: Option<SystemTime>,
-    len: u64,
-    inode: u64,
-}
-
-fn key_of(meta: &std::fs::Metadata) -> Key {
-    #[cfg(unix)]
-    let inode = std::os::unix::fs::MetadataExt::ino(meta);
-    #[cfg(not(unix))]
-    let inode = 0;
-
-    Key { modified: meta.modified().ok(), len: meta.len(), inode }
-}
-
-#[derive(Default)]
-struct Cached {
-    key: Option<Key>,
-    loaded: Option<(Arc<State>, Arc<Index>)>,
-    checked: Option<Instant>,
-}
-
-/// The map and its search index, kept until state.json changes.
-#[derive(Default)]
-pub struct IndexCache {
-    cached: Mutex<Cached>,
-}
-
-impl IndexCache {
-    pub fn get(&self, output: &Path) -> Result<(Arc<State>, Arc<Index>), ApiError> {
-        let mut cached = self.cached.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-
-        if let (Some(loaded), Some(checked)) = (&cached.loaded, cached.checked) {
-            if checked.elapsed() < RECHECK_EVERY {
-                return Ok(loaded.clone());
-            }
-        }
-
-        let meta = std::fs::metadata(store::state_path(output)).map_err(|_| ApiError::NoMap)?;
-        let key = key_of(&meta);
-        cached.checked = Some(Instant::now());
-
-        if let (Some(loaded), true) = (&cached.loaded, cached.key.as_ref() == Some(&key)) {
-            return Ok(loaded.clone());
-        }
-
-        let started = Instant::now();
-        let state = match store::load(output) {
-            Ok(Some(state)) => state,
-            Ok(None) => return Err(ApiError::NoMap),
-            Err(e) if e.downcast_ref::<OtherVersion>().is_some() => return Err(ApiError::OtherVersion(format!("{e:#}"))),
-            Err(e) => return Err(ApiError::Unreadable(format!("{e:#}"))),
-        };
-        let index = Index::build(&state);
-        info!(docs = index.docs.len(), code = index.code.len(), ms = started.elapsed().as_millis() as u64, "search index built");
-
-        let loaded = (Arc::new(state), Arc::new(index));
-        cached.key = Some(key);
-        cached.loaded = Some(loaded.clone());
-
-        Ok(loaded)
     }
 }
 
@@ -132,7 +65,12 @@ pub fn respond(path: &str, query: &str, cache: &IndexCache, output: &Path) -> Op
         _ => return None,
     };
 
-    Some(answer(route, query, cache, output))
+    let started = Instant::now();
+    let answer = answer(route, query, cache, output);
+    let status = answer.as_ref().map_or_else(ApiError::status, |_| 200);
+    info!(path, query, status, ms = started.elapsed().as_millis() as u64, "api request");
+
+    Some(answer)
 }
 
 enum Route<'a> {
@@ -201,15 +139,19 @@ impl SearchParams {
 }
 
 fn is_entry(doc: &Doc) -> bool {
-    matches!(doc.kind, DocKind::Feature | DocKind::System)
+    doc.kind.is_entry()
 }
 
 fn search(index: &Index, params: &SearchParams) -> Result<Value, ApiError> {
     let (terms, corrections) = rank::prepare(index, &params.q, params.as_typed);
     let in_area = |doc: &Doc| params.area.as_deref().is_none_or(|area| doc.area_id == area);
-    let (everywhere, matched) = rank::search_docs(index, &terms, is_entry);
-    let docs: Vec<&rank::DocHit> = everywhere.iter().filter(|h| in_area(&index.docs[h.doc])).collect();
     let in_scope = |doc: &Doc| is_entry(doc) && in_area(doc);
+    // Whether every word matched is decided inside the chosen area; the per-area counts look everywhere.
+    let (docs, matched) = rank::search_docs(index, &terms, in_scope);
+    let everywhere = match params.area {
+        Some(_) => rank::search_docs(index, &terms, is_entry).0,
+        None => docs.clone(),
+    };
     let unowned = params.area.is_none();
     let code = |tab| rank::search_code(index, &terms, tab, in_scope, unowned);
     let (routes, functions, files) = (code(CodeTab::Routes), code(CodeTab::Functions), code(CodeTab::Files));
@@ -225,7 +167,7 @@ fn search(index: &Index, params: &SearchParams) -> Result<Value, ApiError> {
         .iter()
         .map(|a| json!({ "id": a.id, "name": a.name, "docs": by_area.get(a.id.as_str()).copied().unwrap_or(0) }))
         .collect();
-    let page = |total: usize| params.offset.min(total)..(params.offset + params.limit).min(total);
+    let page = |total: usize| params.offset.min(total)..params.offset.saturating_add(params.limit).min(total);
 
     let (kind, total, results): (&str, usize, Vec<Value>) = match params.kind {
         Kind::Docs => ("docs", docs.len(), docs[page(docs.len())].iter().map(|h| doc_result(index, h)).collect()),
@@ -240,7 +182,7 @@ fn search(index: &Index, params: &SearchParams) -> Result<Value, ApiError> {
     };
 
     Ok(json!({
-        "query": params.q,
+        "query": params.q.chars().take(MAX_QUERY_CHARS).collect::<String>(),
         "terms": terms.iter().map(|t| &t.needle).collect::<Vec<_>>(),
         "corrected": corrections.iter().map(|c| json!({ "from": c.from, "to": c.to })).collect::<Vec<_>>(),
         "as_typed": params.as_typed,
@@ -306,10 +248,13 @@ struct Connection {
     names: Vec<String>,
 }
 
-fn kind_str(kind: EntryKind) -> &'static str {
-    match kind {
-        EntryKind::Feature => "feature",
-        EntryKind::System => "system",
+fn connection(other: &Entry, called: Option<&Called>) -> Connection {
+    Connection {
+        id: other.slug.clone(),
+        name: other.name.clone(),
+        kind: DocKind::from(other.kind()).as_str(),
+        count: called.map_or(0, |c| c.count),
+        names: called.map(|c| c.names.clone()).unwrap_or_default(),
     }
 }
 
@@ -331,36 +276,8 @@ fn doc(state: &State, index: &Index, id: &str) -> Result<Value, ApiError> {
         files.insert(format!("{}:{}", unit.source, unit.path));
     }
 
-    let uses: Vec<Connection> = entry
-        .uses
-        .iter()
-        .filter_map(|to| settled(to))
-        .map(|other| {
-            let called = entry.calls.get(&other.slug);
-            Connection {
-                id: other.slug.clone(),
-                name: other.name.clone(),
-                kind: kind_str(other.kind()),
-                count: called.map_or(0, |c| c.count),
-                names: called.map(|c| c.names.clone()).unwrap_or_default(),
-            }
-        })
-        .collect();
-    let used_by: Vec<Connection> = entry
-        .used_by
-        .iter()
-        .filter_map(|from| settled(from))
-        .map(|other| {
-            let called = other.calls.get(id);
-            Connection {
-                id: other.slug.clone(),
-                name: other.name.clone(),
-                kind: kind_str(other.kind()),
-                count: called.map_or(0, |c| c.count),
-                names: called.map(|c| c.names.clone()).unwrap_or_default(),
-            }
-        })
-        .collect();
+    let uses: Vec<Connection> = entry.uses.iter().filter_map(|to| settled(to)).map(|other| connection(other, entry.calls.get(&other.slug))).collect();
+    let used_by: Vec<Connection> = entry.used_by.iter().filter_map(|from| settled(from)).map(|other| connection(other, other.calls.get(id))).collect();
     let entry_points: Vec<Value> = entry
         .entry_points
         .iter()
@@ -370,7 +287,7 @@ fn doc(state: &State, index: &Index, id: &str) -> Result<Value, ApiError> {
     Ok(json!({
         "id": entry.slug,
         "name": entry.name,
-        "kind": kind_str(entry.kind()),
+        "kind": indexed.kind.as_str(),
         "area": { "id": indexed.area_id, "name": indexed.area_name },
         "group": indexed.group,
         "repos": entry.sources,
@@ -489,7 +406,7 @@ fn meta(state: &State, index: &Index) -> Value {
 // ---------- query strings ----------
 
 /// `a=1&b=two+words` → {a: "1", b: "two words"}. Bad percent-encoding or UTF-8 is refused, not guessed.
-pub fn parse_query(query: &str) -> Result<HashMap<String, String>, ApiError> {
+fn parse_query(query: &str) -> Result<HashMap<String, String>, ApiError> {
     let mut params = HashMap::new();
 
     for pair in query.split('&').filter(|p| !p.is_empty()) {
@@ -510,7 +427,7 @@ fn decode(text: &str) -> Result<String, ApiError> {
         match bytes[i] {
             b'+' => out.push(b' '),
             b'%' => {
-                let hex = text.get(i + 1..i + 3).ok_or_else(bad)?;
+                let hex = text.get(i + 1..i + 3).filter(|h| h.bytes().all(|b| b.is_ascii_hexdigit())).ok_or_else(bad)?;
                 out.push(u8::from_str_radix(hex, 16).map_err(|_| bad())?);
                 i += 2;
             }
@@ -537,6 +454,7 @@ mod tests {
         assert!(parse_query("q=%zz").is_err());
         assert!(parse_query("q=%ff").is_err());
         assert!(parse_query("q=%4").is_err());
+        assert!(parse_query("q=%+f").is_err());
     }
 
     #[test]

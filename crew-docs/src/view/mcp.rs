@@ -2,15 +2,14 @@
 //! with JSON, no event stream, no sessions). Two tools: search the docs, read one.
 
 use std::path::Path;
-
-use serde_json::{json, Value};
-use tracing::{info, warn};
-
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
+use serde_json::{json, Value};
+use tracing::{info, warn};
 
-use crate::map::store::OVERVIEW_FILE;
+use crate::map::model::EntryKind;
+use crate::map::store::{AREAS_FOLDER, OVERVIEW_FILE};
 use crate::search::index::{DocKind, Index, Section};
 use crate::search::rank;
 use crate::util::slugify;
@@ -18,8 +17,6 @@ use crate::util::slugify;
 /// Matches returned when the agent does not say, and the most it may ask for.
 const DEFAULT_LIMIT: usize = 8;
 const MAX_LIMIT: usize = 20;
-/// Folders of docs an agent may read.
-const FOLDERS: [&str; 3] = ["areas", "features", "systems"];
 
 /// The map's search index, built on demand; the error says why there is none.
 pub type IndexSource<'a> = &'a dyn Fn() -> std::result::Result<Arc<Index>, String>;
@@ -86,7 +83,7 @@ fn tools() -> Value {
     json!([
         {
             "name": "search_docs",
-            "description": "Find the docs about a part of the product: features, shared systems, product areas. Returns the best matches with their path, a one-line summary and a snippet.",
+            "description": "Find the docs about a part of the product: features, shared systems, product areas. Returns the best matches with their path, a short summary and the passage that matched.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -121,7 +118,6 @@ fn call_tool(output: &Path, index: IndexSource, params: &Value) -> std::result::
                 Err(reason) => return Ok(text_result(&format!("No map to search: {reason}"), true)),
             };
             let text = search_text(&index, query, limit);
-            info!(query, limit, "mcp search");
 
             Ok(text_result(&text, false))
         }
@@ -150,9 +146,9 @@ fn text_result(text: &str, is_error: bool) -> Value {
 /// Where a doc's Markdown is, as `read_doc` takes it.
 fn doc_path(kind: DocKind, id: &str) -> String {
     match kind {
-        DocKind::Feature => format!("features/{id}.md"),
-        DocKind::System => format!("systems/{id}.md"),
-        DocKind::Area => format!("areas/{id}.md"),
+        DocKind::Feature => format!("{}/{id}.md", EntryKind::Feature.folder()),
+        DocKind::System => format!("{}/{id}.md", EntryKind::System.folder()),
+        DocKind::Area => format!("{AREAS_FOLDER}/{id}.md"),
         DocKind::Overview => OVERVIEW_FILE.to_string(),
     }
 }
@@ -162,7 +158,7 @@ fn doc_path(kind: DocKind, id: &str) -> String {
 fn search_text(index: &Index, query: &str, limit: usize) -> String {
     let (terms, corrections) = rank::prepare(index, query, false);
     let (hits, matched) = rank::search_docs(index, &terms, |doc| doc.written);
-    info!(query, results = hits.len(), "mcp search results");
+    info!(query, limit, results = hits.len(), "mcp search");
 
     if hits.is_empty() {
         return format!("No doc mentions {query:?}. Read overview.md for the list of every feature and system, or try other words.");
@@ -206,7 +202,7 @@ fn search_text(index: &Index, query: &str, limit: usize) -> String {
 pub fn read_doc(output: &Path, path: &str) -> Result<String> {
     let allowed = path == OVERVIEW_FILE
         || path.split_once('/').is_some_and(|(folder, file)| {
-            FOLDERS.contains(&folder) && file.strip_suffix(".md").is_some_and(|slug| !slug.is_empty() && slugify(slug) == slug)
+            [AREAS_FOLDER, EntryKind::Feature.folder(), EntryKind::System.folder()].contains(&folder) && file.strip_suffix(".md").is_some_and(|slug| !slug.is_empty() && slugify(slug) == slug)
         });
 
     if !allowed {
