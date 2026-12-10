@@ -2,10 +2,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use serde::{Deserialize, Serialize};
 
-use crate::agents::reconcile::Reconciliation;
 use crate::graph::candidates::CandidateKind;
 use crate::map::model::{DocStatus, Entry, EntryKind, State};
-use crate::util::{slugify, MAX_SLUG};
+use crate::util::{plain_title, slugify, MAX_SLUG};
 
 /// What the lead (or the script, without a model) needs to know about one candidate group.
 #[derive(Debug, Clone, Serialize)]
@@ -223,14 +222,11 @@ pub fn validate(
 }
 
 fn clean_name(name: &str) -> String {
-    name.chars()
-        .filter(|c| !c.is_control())
-        .collect::<String>()
-        .trim()
-        .chars()
-        .take(80)
-        .collect()
+    plain_title(name, MAX_NAME)
 }
+
+/// The longest name an entry carries.
+const MAX_NAME: usize = 80;
 
 fn unique_slug(base: &str, taken: &BTreeSet<String>) -> String {
     if !taken.contains(base) {
@@ -404,6 +400,31 @@ fn make_room(entries: &[DecisionEntry], over: &BTreeSet<String>, state: &State) 
     roomy
 }
 
+/// What one look over a source's new entries decided: which of them are one entry, and which need a
+/// better name.
+#[derive(Debug, Clone, Default, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Reconciliation {
+    #[serde(default)]
+    pub merges: Vec<Merge>,
+    #[serde(default)]
+    pub renames: Vec<Rename>,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Merge {
+    pub into: String,
+    pub others: Vec<String>,
+    /// The name of the merged entry; empty keeps the name of `into`.
+    #[serde(default)]
+    pub name: String,
+}
+
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct Rename {
+    pub slug: String,
+    pub name: String,
+}
+
 /// Applies what one look over a source's new entries decided, piece by piece: a merge or rename that
 /// does not hold is skipped and reported, and the rest still happens. Returns what was skipped.
 pub fn reconcile(state: &mut State, decided: &Reconciliation, created: &BTreeSet<String>) -> Vec<String> {
@@ -457,7 +478,42 @@ pub fn reconcile(state: &mut State, decided: &Reconciliation, created: &BTreeSet
     }
 
     state.links.retain(|link| link.from != link.to);
+
+    let renamed: Vec<&String> = decided.merges.iter().filter(|m| !m.name.trim().is_empty()).map(|m| &m.into).chain(decided.renames.iter().map(|r| &r.slug)).collect();
+
+    for slug in renamed.into_iter().filter(|slug| created.contains(*slug)) {
+        follow_name(state, slug);
+    }
+
     skipped
+}
+
+/// Gives a renamed entry the slug its new name makes, so the file it is written to matches its title
+/// ("checkout-2" renamed to "Refunds" becomes "refunds"). Only safe before the entry's first doc.
+fn follow_name(state: &mut State, old: &str) {
+    let Some(name) = state.entries.get(old).map(|e| e.name.clone()) else { return };
+    let taken: BTreeSet<String> = state.entries.keys().filter(|slug| slug.as_str() != old).cloned().collect();
+    let new = unique_slug(&slugify(&name), &taken);
+
+    if new == old {
+        return;
+    }
+
+    let mut entry = state.entries.remove(old).expect("checked");
+    entry.slug = new.clone();
+    state.entries.insert(new.clone(), entry);
+
+    for unit in state.units.values_mut().filter(|u| u.entry.as_deref() == Some(old)) {
+        unit.entry = Some(new.clone());
+    }
+
+    for link in state.links.iter_mut() {
+        for end in [&mut link.from, &mut link.to] {
+            if end == old {
+                *end = new.clone();
+            }
+        }
+    }
 }
 
 fn mergeable(state: &State, slugs: &[&String], created: &BTreeSet<String>, taken: &BTreeSet<String>) -> Result<(), String> {
@@ -493,7 +549,7 @@ fn mergeable(state: &State, slugs: &[&String], created: &BTreeSet<String>, taken
 
 fn rename(state: &mut State, slug: &str, name: &str) {
     if let Some(entry) = state.entries.get_mut(slug).filter(|_| is_product_name(name)) {
-        entry.name = name.trim().to_string();
+        entry.name = clean_name(name);
     }
 }
 
@@ -501,7 +557,7 @@ fn rename(state: &mut State, slug: &str, name: &str) {
 fn is_product_name(name: &str) -> bool {
     let name = name.trim();
 
-    !name.is_empty() && name.len() <= 120 && !name.contains('/') && !name.contains('\\')
+    !clean_name(name).is_empty() && !name.contains('/') && !name.contains('\\')
 }
 
 /// Applies a validated plan: creates entries, claims each candidate's units, applies file moves, and
@@ -853,10 +909,13 @@ mod tests {
 
         let skipped = reconcile(&mut state, &decided, &created);
 
-        assert_eq!(state.entries.keys().collect::<Vec<_>>(), vec!["audio", "call-screen"]);
-        assert_eq!(state.entries["call-screen"].name, "In-call screen");
-        assert_eq!(state.entries["audio"].name, "Call audio");
-        assert_eq!(state.units["api:b.js#b~fn"].entry.as_deref(), Some("call-screen"));
+        // A renamed entry's slug follows its name, and its code and links follow the slug.
+        assert_eq!(state.entries.keys().collect::<Vec<_>>(), vec!["call-audio", "in-call-screen"]);
+        assert_eq!(state.entries["in-call-screen"].name, "In-call screen");
+        assert_eq!(state.entries["in-call-screen"].slug, "in-call-screen");
+        assert_eq!(state.entries["call-audio"].name, "Call audio");
+        assert_eq!(state.units["api:b.js#b~fn"].entry.as_deref(), Some("in-call-screen"));
+        assert_eq!(state.units["api:c.js#c~fn"].entry.as_deref(), Some("call-audio"));
         assert_eq!(skipped.len(), 3, "{skipped:?}");
     }
 

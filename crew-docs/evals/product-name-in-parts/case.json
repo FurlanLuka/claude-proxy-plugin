@@ -1,0 +1,38 @@
+{
+  "description": "The product-name fixture, decided in several small parts that cannot see each other. Whatever each part called its piece of Pocket Coach, the joined map must carry the product's own name and not one entry per piece.",
+  "sources": [
+    "api"
+  ],
+  "fixtures": "product-name",
+  "part_chars": 800,
+  "expect": {
+    "apart": [
+      [
+        "api:src/modules/pocketCoach/pocketCoach.service.ts#startPocketCoachSession",
+        "api:src/modules/billing/billing.service.ts#changePlan"
+      ]
+    ],
+    "together": [
+      [
+        "api:src/modules/pocketCoach/pocketCoach.service.ts#startPocketCoachSession",
+        "api:src/modules/pocketCoach/pocketCoach.service.ts#addPocketCoachTurn"
+      ]
+    ],
+    "features": [
+      "api:src/modules/pocketCoach/pocketCoach.service.ts#startPocketCoachSession",
+      "api:src/modules/billing/billing.service.ts#changePlan"
+    ],
+    "named": [
+      {
+        "unit": "api:src/modules/pocketCoach/pocketCoach.service.ts#startPocketCoachSession",
+        "contains": "Pocket Coach"
+      },
+      {
+        "unit": "api:src/modules/pocketCoach/pocketCoachNudges.job.ts#sendPocketCoachNudges",
+        "contains": "Pocket Coach"
+      }
+    ],
+    "max_features": 3,
+    "overview_names_all": true
+  }
+}

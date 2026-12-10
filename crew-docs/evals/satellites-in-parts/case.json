@@ -1,0 +1,41 @@
+{
+  "description": "The satellites fixture, decided in several small parts that cannot see each other, as a large repo is. The parts each see one or two pieces; the join step afterwards must fold the pieces around learning goals back together, so the map still has goals, at most one entry for the pieces around goals, and invoices.",
+  "sources": [
+    "api"
+  ],
+  "fixtures": "satellites",
+  "part_chars": 800,
+  "expect": {
+    "apart": [
+      [
+        "api:src/goals/goals.service.ts#createGoal",
+        "api:src/invoices/invoices.service.ts#createInvoice"
+      ],
+      [
+        "api:src/goalReminders/reminders.job.ts#remindAdminsWithoutGoal",
+        "api:src/invoices/invoices.service.ts#createInvoice"
+      ]
+    ],
+    "systems": [
+      "api:src/lib/mail.ts#sendEmail"
+    ],
+    "features": [
+      "api:src/goals/goals.service.ts#createGoal",
+      "api:src/invoices/invoices.service.ts#createInvoice"
+    ],
+    "max_features": 3,
+    "docs": [
+      {
+        "unit": "api:src/goalReminders/reminders.job.ts#remindAdminsWithoutGoal",
+        "any_words": [
+          "remind",
+          "goal"
+        ],
+        "mentions": [
+          "remindAdminsWithoutGoal"
+        ]
+      }
+    ],
+    "overview_names_all": true
+  }
+}

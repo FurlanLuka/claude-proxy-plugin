@@ -126,7 +126,7 @@ mod tests {
 
     #[test]
     fn a_large_repo_lands_in_a_plausible_range() {
-        // speak-api's shape: ~2,100 groups, ~500k lines, a few hundred entries.
+        // A large backend's shape: ~2,100 groups, ~500k lines, a few hundred entries.
         let models = Models::default();
         let lead = lead_cost(&models, 1_000_000, 2_100);
         let writers = writer_cost(&models, std::iter::repeat_n(1_200, 400));
@@ -160,7 +160,7 @@ mod tests {
         let no = |_: &str| false;
         let gate = CostGate::new(1.0, &no);
 
-        let error = gate.check("speak-api", 31.4).unwrap_err().to_string();
+        let error = gate.check("backend", 31.4).unwrap_err().to_string();
 
         assert!(error.contains("$31.40"), "{error}");
     }

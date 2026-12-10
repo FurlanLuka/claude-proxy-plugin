@@ -2,7 +2,8 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 use crate::graph::entry_points::EntryPoint;
 use crate::graph::reach::{Corpus, Graph};
-use crate::map::model::{DocStatus, EntryKind, State, UnitRecord, UnitState};
+use crate::map::model::{DocStatus, EntryKind, State, UnitRecord, UnitState, DOC_FORMAT};
+use crate::parse::units::UnitKind;
 
 /// A rewrite this small, with no new code in the entry, goes to the small model with the old doc.
 pub const SMALL_CHANGE_SHARE: f64 = 0.2;
@@ -37,10 +38,13 @@ pub fn apply_renames(state: &mut State, source: &str, renames: &HashMap<String, 
         .map(|u| u.id.clone())
         .collect();
 
-    for old_id in moved {
-        let Some(mut record) = state.units.remove(&old_id) else { continue };
+    // Every moved record leaves before any arrives: when one commit renames a to b and b to c, a's
+    // record must not land on b's while b's is still there.
+    let records: Vec<UnitRecord> = moved.iter().filter_map(|id| state.units.remove(id)).collect();
+
+    for mut record in records {
         let new_path = renames[&record.path].clone();
-        let rest = old_id.split_once('#').map(|(_, r)| r).unwrap_or("");
+        let rest = record.id.split_once('#').map(|(_, r)| r).unwrap_or("").to_string();
         record.id = format!("{source}:{new_path}#{rest}");
         record.path = new_path;
         state.units.insert(record.id.clone(), record);
@@ -199,7 +203,8 @@ pub fn apply_rename_pairs(state: &mut State, case: &RenameCase, pairs: &[(String
 /// 1. every entry point reaching the unit belongs to one entry;
 /// 2. every claimed neighbour (caller or callee) belongs to one entry — repeated, so a chain of new
 ///    helpers follows its caller in;
-/// 3. a new entry point whose reach is mostly one existing feature's code joins that feature.
+/// 3. a file that only registers or mounts handlers goes to the entry most of them belong to;
+/// 4. a new entry point whose reach is mostly one existing feature's code joins that feature.
 ///
 /// Returns the attached (unit id, entry slug) pairs.
 pub fn attach_deterministic(
@@ -287,6 +292,51 @@ pub fn attach_deterministic(
         attached.extend(round);
     }
 
+    // A file that only registers routes, jobs or commands for several entries is wiring: it goes to
+    // the entry most of what it registers belongs to, and never becomes an entry of its own. A file
+    // that mounts such files follows them, so the pass repeats until nothing moves.
+    let wiring = crate::graph::entry_points::wiring_files(corpus, graph, entry_points);
+
+    loop {
+        let mut round = Vec::new();
+
+        for &u in &wiring {
+            let unit = corpus.unit(u);
+
+            if !is_open(state, u) {
+                continue;
+            }
+
+            let mut owners: BTreeMap<String, usize> = BTreeMap::new();
+
+            // What it registers by name, and what it mounts.
+            let registered = entry_points
+                .iter()
+                .filter(|ep| ep.kind.registers() && ep.source == unit.source && ep.path == unit.path)
+                .flat_map(|ep| ep.seeds.iter());
+
+            for &v in registered.chain(&graph.out[u]).collect::<BTreeSet<_>>() {
+                if let Some(slug) = owner(state, v) {
+                    *owners.entry(slug).or_default() += 1;
+                }
+            }
+
+            if let Some((slug, _)) = owners.into_iter().max_by(|a, b| a.1.cmp(&b.1).then_with(|| b.0.cmp(&a.0))) {
+                round.push((corpus.unit(u).id.clone(), slug));
+            }
+        }
+
+        if round.is_empty() {
+            break;
+        }
+
+        for (id, slug) in &round {
+            state.units.get_mut(id).expect("open unit exists").entry = Some(slug.clone());
+        }
+
+        attached.extend(round);
+    }
+
     for (e, ep) in entry_points.iter().enumerate() {
         if ep_entry[e].is_some() || !ep.seeds.iter().all(|&s| is_open(state, s)) {
             continue;
@@ -337,7 +387,8 @@ pub fn writer_size(state: &State, slug: &str) -> WriterSize {
         return WriterSize::Full;
     };
 
-    if entry.what_it_does.is_none() {
+    // A doc in an older format is written afresh: an update keeps the old text, which is what changed.
+    if entry.what_it_does.is_none() || entry.format != DOC_FORMAT {
         return WriterSize::Full;
     }
 
@@ -382,7 +433,7 @@ pub fn remove_empty_entries(state: &mut State) -> Vec<(String, EntryKind)> {
 const IMPLICIT_METHODS: &[&str] = &[
     "drop", "default", "fmt", "clone", "eq", "ne", "hash", "deref", "deref_mut", "from", "into", "partial_cmp",
     "cmp", "next", "__init__", "__str__", "__repr__", "__eq__", "__hash__", "toString", "equals", "hashCode",
-    "description", "deinit", "constructor",
+    "description", "deinit", "constructor", "body",
 ];
 
 /// Gives a file's top level (imports, registrations) and its implicitly called methods to the entry that
@@ -404,7 +455,9 @@ pub fn claim_by_file(state: &mut State) -> usize {
 
     for unit in state.units.values_mut() {
         let eligible = unit.entry.is_none()
-            && (unit.name == crate::parse::units::TOP_LEVEL || IMPLICIT_METHODS.contains(&unit.name.as_str()));
+            && (unit.name == crate::parse::units::TOP_LEVEL
+                || unit.kind == UnitKind::Extension
+                || IMPLICIT_METHODS.contains(&unit.name.as_str()));
         let Some(owners) = lines_by_owner.get(&(unit.source.clone(), unit.path.clone())) else { continue };
 
         if !eligible {
@@ -531,6 +584,10 @@ mod tests {
         state.units.insert("a".into(), record("a", "a.py", Some("t"), "2", Some("1"), 2));
         state.units.insert("b".into(), record("b", "a.py", Some("t"), "1", Some("1"), 20));
 
+        // Written in an older format: the whole doc is redone, however little code changed.
+        assert_eq!(writer_size(&state, "t"), WriterSize::Full);
+
+        state.entries.get_mut("t").unwrap().format = DOC_FORMAT;
         assert_eq!(writer_size(&state, "t"), WriterSize::Small);
 
         state.units.get_mut("b").unwrap().fingerprint = "9".into();

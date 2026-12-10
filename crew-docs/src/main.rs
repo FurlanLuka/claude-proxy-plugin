@@ -12,7 +12,8 @@ use crew_docs::logging;
 use crew_docs::map::store;
 use crew_docs::pipeline::cost::CostGate;
 use crew_docs::pipeline::inspect;
-use crew_docs::pipeline::scan::{self, ScanOptions};
+use crew_docs::pipeline::run::ScanOptions;
+use crew_docs::pipeline::scan;
 use crew_docs::view::server::View;
 
 const DEFAULT_PORT: u16 = 4777;
@@ -60,7 +61,7 @@ enum Command {
         config: Option<PathBuf>,
         #[arg(long)]
         include: Vec<String>,
-        /// Part of a unit id, e.g. a file path or `service.ts#startLesson`.
+        /// Part of a unit id, e.g. a file path or `service.ts#startSession`.
         #[arg(long)]
         unit: Option<String>,
     },
@@ -140,7 +141,7 @@ fn run(cli: Cli) -> Result<bool> {
             let gate = CostGate::new(ASK_ABOVE_DOLLARS, &ask);
             let summary = scan::run(
                 &config,
-                &ScanOptions { llm: client.as_ref().map(|c| c as &dyn Llm), progress: &progress, gate: Some(&gate) },
+                &ScanOptions { llm: client.as_ref().map(|c| c as &dyn Llm), progress: &progress, gate: Some(&gate), part_chars: None },
             )?;
 
             eprintln!(

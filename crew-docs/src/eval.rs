@@ -16,7 +16,8 @@ use serde::Deserialize;
 use crate::agents::llm::{Llm, LlmError, LlmRequest, LlmResponse};
 use crate::config::{Config, Models, Source};
 use crate::map::model::{DocStatus, EntryKind, State, UnitRecord};
-use crate::pipeline::scan::{self, ScanOptions};
+use crate::pipeline::run::ScanOptions;
+use crate::pipeline::scan;
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -24,6 +25,13 @@ pub struct Case {
     #[serde(default)]
     pub description: String,
     pub sources: Vec<String>,
+    /// A sibling case whose source folders this case maps, when it only changes how they are mapped.
+    #[serde(default)]
+    pub fixtures: Option<String>,
+    /// Boundary part size in characters. Set low, the lead decides this small fixture in several
+    /// parts that cannot see each other, as it does for a large repo, and the join step runs.
+    #[serde(default)]
+    pub part_chars: Option<usize>,
     #[serde(default)]
     pub after: Option<After>,
     pub expect: Expect,
@@ -162,10 +170,11 @@ pub fn run_case(dir: &Path, llm: &dyn Llm, models: &Models) -> Result<(Vec<Check
     let recording = Recording::new(llm);
     let quiet = |_: &str| {};
     let mut sources = Vec::new();
+    let fixtures = fixtures_dir(dir, &case);
 
     for name in &case.sources {
         let repo = work.path().join(name);
-        copy_tree(&dir.join(name), &repo)?;
+        copy_tree(&fixtures.join(name), &repo)?;
         git(&repo, &["init", "-q", "-b", "main"])?;
         commit_all(&repo, "fixture")?;
         sources.push(Source { name: name.clone(), path: repo, branch: "main".into(), include: Vec::new() });
@@ -180,7 +189,7 @@ pub fn run_case(dir: &Path, llm: &dyn Llm, models: &Models) -> Result<(Vec<Check
         workers: 3,
         max_workers: 9,
     };
-    scan::run(&config, &ScanOptions { llm: Some(&recording), progress: &quiet, gate: None })?;
+    scan::run(&config, &ScanOptions { llm: Some(&recording), progress: &quiet, gate: None, part_chars: case.part_chars })?;
     let first = crate::map::store::load(&config.output)?.context("first scan saved no map")?;
     let mut last = first.clone();
 
@@ -199,7 +208,7 @@ pub fn run_case(dir: &Path, llm: &dyn Llm, models: &Models) -> Result<(Vec<Check
             commit_all(&source.path, "change")?;
         }
 
-        scan::run(&config, &ScanOptions { llm: Some(&recording), progress: &quiet, gate: None })?;
+        scan::run(&config, &ScanOptions { llm: Some(&recording), progress: &quiet, gate: None, part_chars: case.part_chars })?;
         last = crate::map::store::load(&config.output)?.context("second scan saved no map")?;
     }
 
@@ -207,6 +216,14 @@ pub fn run_case(dir: &Path, llm: &dyn Llm, models: &Models) -> Result<(Vec<Check
     let overview = last.overview.as_ref().map(|o| format!("{}\n{}", o.summary, o.how_it_connects)).unwrap_or_default();
 
     Ok((grade(&case.expect, &first, &last, &overview), recording.totals()))
+}
+
+/// Where a case's source folders live: its own folder, or the sibling case it borrows them from.
+fn fixtures_dir(dir: &Path, case: &Case) -> PathBuf {
+    match &case.fixtures {
+        Some(sibling) => dir.parent().unwrap_or(dir).join(sibling),
+        None => dir.to_path_buf(),
+    }
 }
 
 fn copy_tree(from: &Path, to: &Path) -> Result<()> {
@@ -573,7 +590,7 @@ mod tests {
             let case = load_case(&dir).unwrap();
 
             for source in &case.sources {
-                assert!(dir.join(source).is_dir(), "{} lacks {source}/", dir.display());
+                assert!(fixtures_dir(&dir, &case).join(source).is_dir(), "{} lacks {source}/", dir.display());
             }
         }
     }

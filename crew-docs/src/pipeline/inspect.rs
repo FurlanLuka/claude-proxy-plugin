@@ -6,7 +6,8 @@ use anyhow::Result;
 use crate::config::Config;
 use crate::graph::entry_points::EntryPointKind;
 use crate::map::model::State;
-use crate::pipeline::scan::{self, Snapshot};
+use crate::pipeline::run::Snapshot;
+use crate::pipeline::scan;
 
 /// How many entry points, routes or neighbours one section lists.
 const LISTED: usize = 12;

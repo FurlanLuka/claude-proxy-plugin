@@ -2,6 +2,7 @@ use std::collections::BTreeMap;
 use std::fmt::Write;
 
 use crate::map::model::{DocStatus, Entry, EntryKind, State, UnitRecord};
+use crate::util::plain_title;
 
 const MARK_OPEN: &str = "<!-- crew-docs:generated -->";
 const MARK_CLOSE: &str = "<!-- /crew-docs:generated -->";
@@ -33,6 +34,10 @@ pub fn clean_model_text(text: &str) -> String {
     text.trim().to_string()
 }
 
+/// Names are cleaned when a model gives them; a state file edited by hand or merged from a branch
+/// is cleaned again on the way out.
+const MAX_TITLE: usize = 120;
+
 fn link(from_kind: EntryKind, target: &Entry) -> String {
     let path = if from_kind == target.kind() {
         format!("{}.md", target.slug)
@@ -40,7 +45,7 @@ fn link(from_kind: EntryKind, target: &Entry) -> String {
         format!("../{}/{}.md", target.kind().folder(), target.slug)
     };
 
-    format!("[{}]({path})", target.name)
+    format!("[{}]({path})", plain_title(&target.name, MAX_TITLE))
 }
 
 fn first_sentence(text: &str) -> String {
@@ -70,7 +75,7 @@ pub fn render_entry(state: &State, entry: &Entry) -> String {
         EntryKind::System => "System",
     };
 
-    let _ = writeln!(out, "# {}\n", entry.name);
+    let _ = writeln!(out, "# {}\n", plain_title(&entry.name, MAX_TITLE));
     let _ = writeln!(out, "{MARK_OPEN}\n");
     let area = entry
         .area
@@ -110,7 +115,7 @@ pub fn render_entry(state: &State, entry: &Entry) -> String {
     let mut status_lines = Vec::new();
 
     if !entry.entry_points.is_empty() {
-        status_lines.push(format!("Entry points: {}", code_list(&entry.entry_points)));
+        status_lines.push(format!("Entry points: {}", code_list_first(&entry.entry_points, LISTED_ENTRY_POINTS)));
     }
 
     let built_on_it = entry.used_by.iter().filter(|user| state.leans_on(user, &entry.slug)).count();
@@ -118,7 +123,7 @@ pub fn render_entry(state: &State, entry: &Entry) -> String {
     status_lines.push(if entry.test_files.is_empty() {
         "Tests: none found".to_string()
     } else {
-        format!("Tests: {} files ({})", entry.test_files.len(), code_list(&entry.test_files))
+        format!("Tests: {} files ({})", entry.test_files.len(), code_list_first(&entry.test_files, LISTED_TESTS))
     });
 
     if !entry.flags.is_empty() {
@@ -160,7 +165,7 @@ pub fn render_entry(state: &State, entry: &Entry) -> String {
         units.sort_by_key(|u| u.start_line);
         let names: Vec<String> = units
             .iter()
-            .filter(|u| u.kind != crate::parse::units::UnitKind::File)
+            .filter(|u| is_listed(u))
             .take(SYMBOLS_PER_FILE)
             .map(|u| format!("`{}`", u.qualified))
             .collect();
@@ -178,6 +183,18 @@ pub fn render_entry(state: &State, entry: &Entry) -> String {
 
     let _ = writeln!(out, "\n{MARK_CLOSE}");
     out
+}
+
+/// What a file's line names: its types and functions. A type's stored fields and an extension's
+/// wrapper are covered by the type's own name and would bury the functions among them.
+fn is_listed(unit: &UnitRecord) -> bool {
+    use crate::parse::units::UnitKind;
+
+    match unit.kind {
+        UnitKind::File | UnitKind::Extension => false,
+        UnitKind::Property => !unit.qualified.contains('.'),
+        _ => true,
+    }
 }
 
 fn connections(state: &State, entry: &Entry) -> Vec<String> {
@@ -214,9 +231,14 @@ fn connections(state: &State, entry: &Entry) -> Vec<String> {
         lines.push(format!("Also called from: {}", short_list(touched_by)));
     }
 
+    // What the script found in common with other entries, and between this entry's own repos: one line
+    // per entry, since a feature and its client share a dozen routes and each alone says little.
+    let mut shared: BTreeMap<String, Vec<&str>> = BTreeMap::new();
+
     for l in &state.links {
         if l.from == entry.slug && l.to == entry.slug {
-            lines.push(format!("Across repos: {}", l.reason));
+            let (who, what) = l.reason.split_once(": ").unwrap_or(("", l.reason.as_str()));
+            shared.entry(format!("Across repos, {who}")).or_default().push(what);
             continue;
         }
 
@@ -229,14 +251,26 @@ fn connections(state: &State, entry: &Entry) -> Vec<String> {
         };
 
         if let Some(target) = state.entries.get(other) {
-            lines.push(format!("{}: {}", link(kind, target), l.reason));
+            shared.entry(format!("Shares with {}", link(kind, target))).or_default().push(&l.reason);
         }
+    }
+
+    for (with, reasons) in shared {
+        let more = reasons.len().saturating_sub(REASONS_LISTED);
+        let shown = reasons[..reasons.len() - more].join("; ");
+
+        lines.push(match more {
+            0 => format!("{with}: {shown}"),
+            _ => format!("{with}: {shown}; and {more} more"),
+        });
     }
 
     lines
 }
 
 const TOUCHES_LISTED: usize = 6;
+/// Reasons named per shared-evidence line.
+const REASONS_LISTED: usize = 3;
 
 fn called_names(called: Option<&crate::map::model::Called>) -> String {
     match called.filter(|c| !c.names.is_empty()) {
@@ -265,6 +299,17 @@ fn current_as_of(entry: &Entry) -> String {
     }
 }
 
+/// A status line names this many items and counts the rest: forty test paths bury the line below.
+const LISTED_ENTRY_POINTS: usize = 20;
+const LISTED_TESTS: usize = 8;
+
+fn code_list_first(items: &[String], limit: usize) -> String {
+    match items.len().saturating_sub(limit) {
+        0 => code_list(items),
+        more => format!("{}, and {more} more", code_list(&items[..limit])),
+    }
+}
+
 fn code_list(items: &[String]) -> String {
     items.iter().map(|i| format!("`{i}`")).collect::<Vec<_>>().join(", ")
 }
@@ -276,7 +321,7 @@ pub fn render_area(state: &State, slug: &str) -> String {
     let members = state.area_members(slug);
     let count = |kind: EntryKind| members.iter().filter(|e| e.kind() == kind).count();
 
-    let _ = writeln!(out, "# {}\n", area.name);
+    let _ = writeln!(out, "# {}\n", plain_title(&area.name, MAX_TITLE));
     let _ = writeln!(out, "{MARK_OPEN}\n");
     let _ = writeln!(out, "Product area · {} features · {} systems\n", count(EntryKind::Feature), count(EntryKind::System));
     let _ = writeln!(out, "{MARK_CLOSE}\n");
@@ -329,9 +374,9 @@ fn index_line(entry: &Entry, target: &str) -> String {
     let summary = entry.what_it_does.as_deref().map(first_sentence).unwrap_or_default();
 
     if summary.is_empty() {
-        format!("- [{}]({target})", entry.name)
+        format!("- [{}]({target})", plain_title(&entry.name, MAX_TITLE))
     } else {
-        format!("- [{}]({target}): {}", entry.name, clean_model_text(&summary))
+        format!("- [{}]({target}): {}", plain_title(&entry.name, MAX_TITLE), clean_model_text(&summary))
     }
 }
 
@@ -342,8 +387,8 @@ pub fn render_overview(state: &State) -> String {
     let _ = writeln!(
         out,
         "{} features · {} systems · {}% of {} lines mapped\n",
-        state.entries.values().filter(|e| e.kind() == EntryKind::Feature).count(),
-        state.entries.values().filter(|e| e.kind() == EntryKind::System).count(),
+        state.settled_entries().filter(|e| e.kind() == EntryKind::Feature).count(),
+        state.settled_entries().filter(|e| e.kind() == EntryKind::System).count(),
         state.coverage.percent,
         state.coverage.total_lines
     );
@@ -374,7 +419,7 @@ pub fn render_overview(state: &State) -> String {
             let target = format!("{}/{}.md", crate::map::store::AREAS_FOLDER, area.slug);
             let members = state.area_members(&area.slug);
             let names: Vec<&str> = members.iter().map(|e| e.name.as_str()).collect();
-            let _ = writeln!(out, "- [{}]({target}): {}", area.name, names.join(", "));
+            let _ = writeln!(out, "- [{}]({target}): {}", plain_title(&area.name, MAX_TITLE), names.join(", "));
         }
 
         let _ = writeln!(out);
@@ -384,7 +429,7 @@ pub fn render_overview(state: &State) -> String {
         let _ = writeln!(out, "## {title}\n");
         let mut any = false;
 
-        for entry in state.entries.values().filter(|e| e.kind() == kind) {
+        for entry in state.settled_entries().filter(|e| e.kind() == kind) {
             any = true;
             let _ = writeln!(out, "{}", index_line(entry, &format!("{}/{}.md", kind.folder(), entry.slug)));
         }
@@ -394,6 +439,17 @@ pub fn render_overview(state: &State) -> String {
         }
 
         let _ = writeln!(out);
+    }
+
+    let drafts: Vec<&Entry> = state.entries.values().filter(|e| e.provisional).collect();
+
+    if !drafts.is_empty() {
+        let lines: u32 = drafts.iter().flat_map(|e| state.units_of(&e.slug)).map(|u| u.lines).sum();
+        let _ = writeln!(
+            out,
+            "## Not mapped yet\n\n{} groups of code ({lines} lines) are still the script's draft: drawing their boundaries failed in this run, and the next scan tries again.\n",
+            drafts.len()
+        );
     }
 
     let _ = writeln!(out, "{MARK_CLOSE}");
@@ -471,7 +527,7 @@ mod tests {
         // A system is used whatever the count; one call into another feature only touches it.
         assert!(doc.contains("Uses [Mail](../systems/mail.md): `send`"));
         assert!(doc.contains("Also calls into: [iOS reminders](ios.md)"));
-        assert!(doc.contains("[iOS reminders](ios.md): same route /remind"));
+        assert!(doc.contains("- Shares with [iOS reminders](ios.md): same route /remind\n"));
         assert!(doc.contains("- `api:remind.js`: `findDue`"));
         assert!(doc.contains("Behind flags: `smart`"));
         assert_eq!(doc.matches("<!-- /crew-docs:generated -->").count(), 2);
@@ -484,6 +540,45 @@ mod tests {
         );
 
         assert_eq!(cleaned, "Sends mail. t [ok](https://example.com) bad [rel](../systems/db.md)");
+    }
+
+    #[test]
+    fn shared_evidence_is_one_line_per_entry_and_long_lists_are_counted() {
+        let mut state = state();
+
+        for route in ["/a", "/b", "/c"] {
+            state.links.push(Link { from: "reminders".into(), to: "ios".into(), reason: format!("same route {route}") });
+        }
+
+        for route in ["/x", "/y"] {
+            state.links.push(Link { from: "reminders".into(), to: "reminders".into(), reason: format!("api and ios joined: same route {route}") });
+        }
+
+        let entry = state.entries.get_mut("reminders").unwrap();
+        entry.test_files = (1..=9).map(|n| format!("t{n}.js")).collect();
+        entry.entry_points = (1..=21).map(|n| format!("GET /r{n:02}")).collect();
+        entry.name = "Due-date [reminders](x)".into();
+        let doc = render_entry(&state, &state.entries["reminders"]);
+
+        assert!(doc.contains("- Shares with [iOS reminders](ios.md): same route /remind; same route /a; same route /b; and 1 more\n"), "{doc}");
+        assert!(doc.contains("- Across repos, api and ios joined: same route /x; same route /y\n"), "{doc}");
+        assert!(doc.contains("Tests: 9 files (`t1.js`, `t2.js`, `t3.js`, `t4.js`, `t5.js`, `t6.js`, `t7.js`, `t8.js`, and 1 more)"), "{doc}");
+        assert!(doc.contains("`GET /r20`, and 1 more"), "{doc}");
+        // A name cannot open a link of its own.
+        assert!(doc.starts_with("# Due-date reminders(x)\n"), "{doc}");
+    }
+
+    #[test]
+    fn drafts_are_counted_apart_from_the_map() {
+        let mut state = state();
+        state.entries.get_mut("ios").unwrap().provisional = true;
+        state.units.get_mut("api:remind.js#findDue~fn").unwrap().entry = Some("ios".into());
+        let overview = render_overview(&state);
+
+        assert!(overview.contains("1 features · 1 systems"), "{overview}");
+        assert!(!overview.contains("features/ios.md"), "{overview}");
+        assert!(overview.contains("## Not mapped yet\n\n1 groups of code (3 lines)"), "{overview}");
+        assert!(!render_overview(&self::state()).contains("Not mapped yet"));
     }
 
     #[test]

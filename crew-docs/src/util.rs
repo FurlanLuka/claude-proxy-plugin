@@ -13,6 +13,24 @@ pub fn fnv1a_hex(bytes: &[u8]) -> String {
     format!("{hash:016x}")
 }
 
+/// A name a model or a state file gave, made safe to print as a heading or as link text: one line, no
+/// characters that would open a link, a tag or a code span, at most `max` characters.
+pub fn plain_title(text: &str, max: usize) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() && !matches!(c, '[' | ']' | '<' | '>' | '`'))
+        .collect::<String>()
+        .trim()
+        .chars()
+        .take(max)
+        .collect()
+}
+
+/// Whether `text` is a full git object id, the only thing a stored commit may be: it is handed to git
+/// as an argument, and a state file can arrive from anywhere.
+pub fn is_commit_id(text: &str) -> bool {
+    matches!(text.len(), 40 | 64) && text.chars().all(|c| c.is_ascii_hexdigit())
+}
+
 /// Lowercase `[a-z0-9-]` slug. Slugs become file names, so nothing else may survive.
 /// Longest slug [`slugify`] keeps; anything that adds to a slug must stay within it.
 pub const MAX_SLUG: usize = 60;
@@ -82,6 +100,14 @@ mod tests {
         assert_eq!(fnv1a_hex(b"abc"), fnv1a_hex(b"abc"));
         assert_ne!(fnv1a_hex(b"abc"), fnv1a_hex(b"abd"));
         assert_eq!(fnv1a_hex(b""), "cbf29ce484222325");
+    }
+
+    #[test]
+    fn titles_and_commit_ids_are_made_safe() {
+        assert_eq!(plain_title("  Goals](javascript:x) <b>`now`\nnext  ", 80), "Goals(javascript:x) bnownext");
+        assert_eq!(plain_title("abcdef", 3), "abc");
+        assert!(is_commit_id(&"a1".repeat(20)) && is_commit_id(&"0f".repeat(32)));
+        assert!(!is_commit_id("--output=/tmp/x") && !is_commit_id("main") && !is_commit_id(&"g".repeat(40)));
     }
 
     #[test]

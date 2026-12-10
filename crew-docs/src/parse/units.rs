@@ -18,6 +18,9 @@ pub enum UnitKind {
     Class,
     Interface,
     Module,
+    /// Members added to a type declared elsewhere (a Swift `extension`). Named after that type, so its
+    /// members read `Type.member`; nothing refers to the extension itself.
+    Extension,
     Constant,
     Type,
     Property,
@@ -34,6 +37,7 @@ impl UnitKind {
             "class" => Self::Class,
             "interface" => Self::Interface,
             "module" => Self::Module,
+            "extension" => Self::Extension,
             "constant" => Self::Constant,
             "type" => Self::Type,
             "property" => Self::Property,
@@ -50,6 +54,7 @@ impl UnitKind {
             Self::Class => "class",
             Self::Interface => "interface",
             Self::Module => "module",
+            Self::Extension => "extension",
             Self::Constant => "const",
             Self::Type => "type",
             Self::Property => "prop",
@@ -442,9 +447,16 @@ fn collect_tags(query: &Query, root: Node, bytes: &[u8]) -> (Vec<Definition>, Ve
             continue;
         }
 
+        let kind = UnitKind::from_capture(capture_name);
+        // `extension [Turn]` and `extension Turn?` extend `Turn`: the name is the type, not its spelling.
+        let name = match kind {
+            UnitKind::Extension => name.chars().filter(|c| c.is_alphanumeric() || matches!(c, '_' | '.')).collect(),
+            _ => name.to_string(),
+        };
+
         defs.push(Definition {
-            kind: UnitKind::from_capture(capture_name),
-            name: name.to_string(),
+            kind,
+            name,
             start_byte: node.start_byte(),
             end_byte: node.end_byte(),
             start_line: node.start_position().row,
@@ -847,6 +859,22 @@ mod tests {
         let file = parse("cases.test.ts", &format!("it.each([['{padding}山水', 'a-b']])('works', () => {{}})\n"));
 
         assert!(unit(&file, TOP_LEVEL).flags.is_empty());
+    }
+
+    #[test]
+    fn a_swift_extension_is_named_for_the_type_it_extends() {
+        let file = parse(
+            "App/Coordinator+Options.swift",
+            "extension Coordinator {\n    func selectOption() {\n        send()\n    }\n\n    func addOption() {}\n}\n",
+        );
+        let names: Vec<&str> = file.units.iter().map(|u| u.qualified.as_str()).collect();
+
+        assert!(names.contains(&"Coordinator.selectOption") && names.contains(&"Coordinator.addOption"), "{names:?}");
+        assert!(!names.contains(&"selectOption"), "{names:?}");
+
+        let sugar = parse("App/Turns+Update.swift", "extension [Turn] {\n    mutating func apply() {}\n}\n");
+
+        assert!(sugar.units.iter().any(|u| u.qualified == "Turn.apply"), "{:?}", sugar.units.iter().map(|u| &u.qualified).collect::<Vec<_>>());
     }
 
     #[test]

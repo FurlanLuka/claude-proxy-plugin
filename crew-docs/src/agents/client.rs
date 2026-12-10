@@ -88,7 +88,7 @@ impl Client {
         Self { agent, credential: Mutex::new(credential), url, sleep, throttled: AtomicU64::new(0) }
     }
 
-    #[doc(hidden)]
+    #[cfg(test)]
     pub fn for_test(api_key: &str, url: &str, sleep: Sleeper) -> Self {
         Self::new(Credential::ApiKey(api_key.into()), url.into(), sleep)
     }

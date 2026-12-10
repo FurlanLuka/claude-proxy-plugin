@@ -10,7 +10,9 @@ use crate::util::{fnv1a_hex, slugify};
 pub const STATE_VERSION: u32 = 1;
 /// Version of what a doc's prose contains. Raise it when the writer's sections change, so existing
 /// maps rewrite their docs in the new shape (the cost check asks first).
-pub const DOC_FORMAT: u32 = 2;
+pub const DOC_FORMAT: u32 = 3;
+/// The shape of an area page's summary. Raising it rewrites every area page on the next scan.
+pub const AREA_FORMAT: u32 = 2;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -123,7 +125,7 @@ pub struct Entry {
     pub format: u32,
     pub how_it_works: Option<String>,
     /// The product line it belongs to ("B2B / Organizations"), and optionally a finer group inside it
-    /// ("Learner management"). Assigned from the written docs, not from code.
+    /// ("Guest management"). Assigned from the written docs, not from code.
     #[serde(default)]
     pub area: Option<String>,
     #[serde(default)]
@@ -285,7 +287,14 @@ impl State {
         }
     }
 
-    /// The entries in each area, by area slug, in name order.
+    /// Entries whose boundaries are settled. A draft, kept by the script because the boundary step
+    /// failed for its part, is redrawn on the next scan: it has no doc, no area and no place in the
+    /// overview until then.
+    pub fn settled_entries(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.values().filter(|e| !e.provisional)
+    }
+
+    /// The entries of one area, in name order.
     pub fn area_members(&self, area_slug: &str) -> Vec<&Entry> {
         let mut members: Vec<&Entry> = self
             .entries
@@ -323,7 +332,7 @@ impl State {
 
     /// Fingerprint of what an area's page is written from: its entries' names and plain sections.
     pub fn area_input_hash(&self, area_slug: &str) -> String {
-        let mut text = String::new();
+        let mut text = format!("format {AREA_FORMAT}\n");
 
         for entry in self.area_members(area_slug) {
             text.push_str(&entry.name);
@@ -344,7 +353,7 @@ impl State {
     pub fn taxonomy_input_hash(&self) -> String {
         let mut text = String::new();
 
-        for entry in self.entries.values() {
+        for entry in self.settled_entries() {
             let _ = writeln!(text, "{}\t{}\t{:?}", entry.slug, entry.name, entry.kind());
         }
 

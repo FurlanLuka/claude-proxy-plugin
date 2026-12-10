@@ -80,7 +80,7 @@ impl NameIndex {
         for i in 0..corpus.len() {
             let unit = corpus.unit(i);
 
-            if unit.kind == UnitKind::File {
+            if matches!(unit.kind, UnitKind::File | UnitKind::Extension) {
                 continue;
             }
 
@@ -109,7 +109,7 @@ impl NameIndex {
         for i in 0..corpus.len() {
             let unit = corpus.unit(i);
 
-            if unit.kind != UnitKind::File {
+            if !matches!(unit.kind, UnitKind::File | UnitKind::Extension) {
                 by_file[corpus.units[i].0].entry(unit.name.clone()).or_default().push(i);
             }
         }
@@ -279,6 +279,30 @@ impl NameIndex {
         }
     }
 
+    /// Whether a name that resolved to the single definition `to` is sure enough to state as a fact.
+    /// Where files do not import each other by name (Swift, Java, Go), a member found by its bare
+    /// name (`.hidden`, `store.clear()`) may be a library's: it counts only when the caller's file
+    /// names the type it belongs to, and only one type carries that name.
+    fn is_fact(&self, corpus: &Corpus, from: usize, to: usize) -> bool {
+        let (file, target) = (corpus.units[from].0, corpus.unit(to));
+
+        if file == corpus.units[to].0 || self.imports.is_strict(file) {
+            return true;
+        }
+
+        let Some((owner, _)) = target.qualified.split_once('.') else { return true };
+        // `Constants`, `Style`, `State`: a type name many files give their own private type says
+        // nothing about which one is meant.
+        let owners = self
+            .by_source
+            .get(&target.source)
+            .and_then(|names| names.get(owner))
+            .map(|defs| defs.iter().filter(|&&d| corpus.unit(d).kind.is_type_like()).count())
+            .unwrap_or(0);
+
+        owners <= 1 && self.file_words[file].contains(owner)
+    }
+
     /// The file a local name of `file` was imported from, when it is one of ours.
     pub fn import_file(&self, file: usize, local: &str) -> Option<usize> {
         self.imports.lookup(file, local).map(|(target, _)| target)
@@ -402,7 +426,9 @@ pub fn build_graph(corpus: &Corpus, names: &NameIndex) -> Graph {
             let found = names.resolve_call(corpus, from, call);
 
             if let [only] = found.as_slice() {
-                exact.insert(*only);
+                if names.is_fact(corpus, from, *only) {
+                    exact.insert(*only);
+                }
             }
 
             targets.extend(found);
@@ -416,7 +442,9 @@ pub fn build_graph(corpus: &Corpus, names: &NameIndex) -> Graph {
             let found = names.resolve_ident(corpus, from, ident);
 
             if let [only] = found.as_slice() {
-                exact.insert(*only);
+                if names.is_fact(corpus, from, *only) {
+                    exact.insert(*only);
+                }
             }
 
             targets.extend(found);
@@ -562,6 +590,38 @@ pub mod tests {
             .collect();
 
         assert_eq!(targets, vec!["Reminder"]);
+    }
+
+    #[test]
+    fn a_member_found_by_its_bare_name_is_a_fact_only_when_the_file_names_its_type() {
+        let c = corpus(&[
+            ("ios", "Glow.swift", "struct GlowTarget {\n    func dimmed() -> Int { return 1 }\n}\n"),
+            ("ios", "Goals.swift", "func showGoals(view: Shape) {\n    view.dimmed()\n}\n"),
+            ("ios", "Call.swift", "func showCall(target: GlowTarget) {\n    target.dimmed()\n}\n"),
+        ]);
+        let graph = build_graph(&c, &NameIndex::new(&c));
+        let dimmed = idx(&c, "GlowTarget.dimmed");
+
+        assert!(graph.out[idx(&c, "showGoals")].contains(&dimmed), "reach still follows the name");
+        assert!(!graph.exact_out[idx(&c, "showGoals")].contains(&dimmed));
+        assert!(graph.exact_out[idx(&c, "showCall")].contains(&dimmed));
+    }
+
+    #[test]
+    fn a_type_name_many_files_use_proves_nothing_and_an_extension_is_not_a_second_type() {
+        let c = corpus(&[
+            ("ios", "Card.swift", "struct Card {\n    enum Constants {\n        static func lineWidth() -> Int { return 1 }\n    }\n}\n"),
+            ("ios", "Row.swift", "struct Row {\n    enum Constants {\n        static func inset() -> Int { return 2 }\n    }\n    func draw(shape: Shape) {\n        shape.lineWidth()\n    }\n}\n"),
+            ("ios", "Coordinator.swift", "struct Coordinator {\n    func start() {}\n}\n"),
+            ("ios", "Coordinator+Stop.swift", "extension Coordinator {\n    func stop() {}\n}\n"),
+            ("ios", "App.swift", "func launch(coordinator: Coordinator) {\n    coordinator.stop()\n}\n"),
+        ]);
+        let graph = build_graph(&c, &NameIndex::new(&c));
+
+        // Row.swift says "Constants" for its own type; that does not make Card's `lineWidth` its callee.
+        assert!(!graph.exact_out[idx(&c, "Row.draw")].contains(&idx(&c, "Card.Constants.lineWidth")));
+        // An extension adds to the one `Coordinator`: naming the type still reaches its members.
+        assert!(graph.exact_out[idx(&c, "launch")].contains(&idx(&c, "Coordinator.stop")));
     }
 
     #[test]

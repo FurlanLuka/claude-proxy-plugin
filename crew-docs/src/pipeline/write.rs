@@ -13,7 +13,7 @@ use crate::map::catchup::{writer_size, WriterSize};
 use crate::map::model::{DocStatus, EntryKind, State, DOC_FORMAT};
 use crate::map::render::{clean_model_text, render_area, render_entry, render_overview};
 use crate::map::store;
-use crate::pipeline::scan::{save, Progress, Snapshot};
+use crate::pipeline::run::{save, Progress, Snapshot};
 use crate::pipeline::workers::{self, Owner};
 use crate::util::today;
 
@@ -331,7 +331,7 @@ fn prepare_job(state: &State, config: &Config, snapshot: &Snapshot, slug: &str) 
     };
     let (task, model, effort, max_tokens) = match size {
         WriterSize::Small => (Task::SmallWriter, config.models.small.clone(), Effort::Low, 6000),
-        WriterSize::Full => (Task::Writer, config.models.writer.clone(), Effort::Medium, 12_000),
+        WriterSize::Full => (Task::Writer, config.models.writer.clone(), Effort::Medium, 24_000),
     };
 
     WriteJob {
@@ -373,11 +373,40 @@ fn called_symbols(state: &State, snapshot: &Snapshot, own_ids: &HashSet<String>,
 }
 
 /// Runs on a worker thread: one call, a check, and one retry that is told what was wrong.
+/// What to do with a writer's answer that parsed.
+#[derive(Debug, PartialEq)]
+enum DocVerdict {
+    Accept(WriterOutput),
+    /// Worth one more call. `fallback` is this answer made safe to keep, for when the next is worse.
+    Retry { problems: Vec<String>, fallback: WriterOutput },
+}
+
+/// Naming real code that another entry owns is harmless: the name becomes plain text and the doc
+/// stands. A name that exists nowhere, or a walkthrough that runs long, is worth one request to fix.
+/// A second answer is kept whatever it holds: a doc with a flaw beats no doc.
+fn judge_doc(attempt: usize, doc: WriterOutput, allowed: &HashSet<String>, known: &HashSet<String>) -> DocVerdict {
+    let names = writer::name_problems(&doc, allowed, known);
+    let invented: Vec<String> = names
+        .iter()
+        .filter(|(name, _)| !writer::is_known_name(name, known))
+        .map(|(_, problem)| problem.clone())
+        .collect();
+    let problems: Vec<String> = writer::too_long(&doc).into_iter().chain(invented).collect();
+    let kept = writer::unmark_names(doc, &names);
+
+    match attempt == 0 && !problems.is_empty() {
+        true => DocVerdict::Retry { problems, fallback: kept },
+        false => DocVerdict::Accept(kept),
+    }
+}
+
 fn write_entry(llm: &dyn Llm, job: WriteJob) -> WriteResult {
     let mut usage = Usage::default();
     let mut calls = 0;
     let mut request = job.request.clone();
     let mut last_error = String::new();
+    let mut fallback: Option<WriterOutput> = None;
+    let done = |outcome, auth_failed, usage, calls| WriteResult { outcome, auth_failed, usage, calls, fingerprints: job.fingerprints.clone() };
 
     for attempt in 0..2 {
         calls += 1;
@@ -387,39 +416,36 @@ fn write_entry(llm: &dyn Llm, job: WriteJob) -> WriteResult {
                 usage.input += response.usage.input;
                 usage.output += response.usage.output;
 
-                match writer::parse(response.value) {
-                    Ok(doc) => {
-                        let problems = writer::name_problems(&doc, &job.allowed, &job.known);
-
-                        // Naming real code that another entry owns is harmless: the name becomes
-                        // plain text and the doc stands. Only a name that exists nowhere is worth a
-                        // second call, and a second answer is kept either way rather than lost.
-                        let invented = problems.keys().filter(|name| !writer::is_known_name(name, &job.known)).count();
-
-                        if invented == 0 || attempt == 1 {
-                            if !problems.is_empty() {
-                                info!(entry = %job.slug, invented, names = ?problems.keys().collect::<Vec<_>>(), "kept doc with names it does not own unmarked");
-                            }
-
-                            info!(entry = %job.slug, attempt, "doc written");
-                            let doc = writer::unmark_names(doc, &problems);
-                            return WriteResult { outcome: Ok(doc), auth_failed: false, usage, calls, fingerprints: job.fingerprints };
-                        }
-
-                        problems.into_values().collect()
+                match writer::parse(response.value).map(|doc| judge_doc(attempt, doc, &job.allowed, &job.known)) {
+                    Ok(DocVerdict::Accept(doc)) => {
+                        info!(entry = %job.slug, attempt, "doc written");
+                        return done(Ok(doc), false, usage, calls);
+                    }
+                    Ok(DocVerdict::Retry { problems, fallback: kept }) => {
+                        fallback = Some(kept);
+                        problems
                     }
                     Err(problem) => vec![problem],
                 }
             }
+            // Cut off is not a fault of the answer: ask the same thing again with more room. Telling
+            // the writer to be shorter makes it drop sections.
             Err(LlmError::Truncated) => {
                 request.max_tokens = request.max_tokens.saturating_mul(2);
-                vec!["the answer was cut off; keep it shorter".to_string()]
+                last_error = LlmError::Truncated.to_string();
+                warn!(entry = %job.slug, attempt, "doc cut off at the token limit; asking again with more room");
+                continue;
             }
             Err(e @ (LlmError::Refused(_) | LlmError::InvalidOutput(_))) => vec![e.to_string()],
+            Err(e @ LlmError::Auth(_)) => {
+                warn!(entry = %job.slug, error = %e, "writer call failed");
+                return done(Err(e.to_string()), true, usage, calls);
+            }
+            // The service is unreachable: asking again now would fail the same way.
             Err(e) => {
                 warn!(entry = %job.slug, error = %e, "writer call failed");
-                let auth_failed = matches!(e, LlmError::Auth(_));
-                return WriteResult { outcome: Err(e.to_string()), auth_failed, usage, calls, fingerprints: job.fingerprints };
+                last_error = e.to_string();
+                break;
             }
         };
 
@@ -428,8 +454,17 @@ fn write_entry(llm: &dyn Llm, job: WriteJob) -> WriteResult {
         request.prompt = writer::retry_prompt(&job.request.prompt, &problems);
     }
 
-    WriteResult { outcome: Err(last_error), auth_failed: false, usage, calls, fingerprints: job.fingerprints }
+    match fallback {
+        Some(doc) => {
+            warn!(entry = %job.slug, problems = %last_error, "no better second answer; keeping the first");
+            done(Ok(doc), false, usage, calls)
+        }
+        None => done(Err(last_error), false, usage, calls),
+    }
 }
+
+const TAXONOMY_BASE_TOKENS: u32 = 8_000;
+const TAXONOMY_TOKENS_PER_ENTRY: u32 = 80;
 
 /// Sorts entries into product areas and groups from their written docs, when the entry list changed
 /// since the last time. One call; a rejected answer gets one retry, then the old placement stays.
@@ -451,7 +486,8 @@ fn assign_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Pro
         system: taxonomy::SYSTEM.into(),
         prompt: original.clone(),
         schema: taxonomy::schema(),
-        max_tokens: 16_000,
+        // One assignment per entry: the answer grows with the map.
+        max_tokens: TAXONOMY_BASE_TOKENS + TAXONOMY_TOKENS_PER_ENTRY * state.settled_entries().count() as u32,
     };
 
     for attempt in 0..2 {
@@ -605,5 +641,68 @@ fn apply_overview(state: &mut State, answer: Result<LlmResponse, LlmError>, prog
             }
         }
         Err(e) => progress(&format!("✗ overview: {e}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn names(items: &[&str]) -> HashSet<String> {
+        items.iter().map(|s| s.to_string()).collect()
+    }
+
+    fn doc(walkthrough_words: usize, how: &str, mentioned: &[&str]) -> WriterOutput {
+        WriterOutput {
+            what_it_does: "Sends reminders.".into(),
+            walkthrough: "word ".repeat(walkthrough_words),
+            how_it_works: how.into(),
+            functions_mentioned: mentioned.iter().map(|s| s.to_string()).collect(),
+        }
+    }
+
+    fn judge(attempt: usize, doc: WriterOutput) -> DocVerdict {
+        judge_doc(attempt, doc, &names(&["sendDue"]), &names(&["sendDue", "exportCsv"]))
+    }
+
+    #[test]
+    fn a_clean_doc_is_accepted_at_once() {
+        assert!(matches!(judge(0, doc(50, "`sendDue` runs.", &["sendDue"])), DocVerdict::Accept(_)));
+    }
+
+    #[test]
+    fn a_name_another_entry_owns_becomes_plain_text_without_a_retry() {
+        match judge(0, doc(50, "Then `exportCsv` runs.", &["exportCsv"])) {
+            DocVerdict::Accept(kept) => {
+                assert_eq!(kept.how_it_works, "Then exportCsv runs.");
+                assert!(kept.functions_mentioned.is_empty());
+            }
+            other => panic!("expected the doc to stand, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn an_invented_name_or_a_long_walkthrough_is_sent_back_once_with_every_problem() {
+        let long = writer::WALKTHROUGH_WORDS * 2;
+
+        match judge(0, doc(long, "Calls `madeUp`.", &["madeUp"])) {
+            DocVerdict::Retry { problems, fallback } => {
+                assert!(problems.iter().any(|p| p.contains("or fewer")), "{problems:?}");
+                assert!(problems.iter().any(|p| p.contains("madeUp")), "{problems:?}");
+                assert_eq!(fallback.how_it_works, "Calls madeUp.");
+            }
+            other => panic!("expected a retry, got {other:?}"),
+        }
+
+        assert!(matches!(judge(0, doc(long, "`sendDue` runs.", &["sendDue"])), DocVerdict::Retry { .. }));
+        assert!(matches!(judge(0, doc(50, "Calls `madeUp`.", &["madeUp"])), DocVerdict::Retry { .. }));
+    }
+
+    #[test]
+    fn a_second_answer_is_kept_whatever_it_holds() {
+        match judge(1, doc(writer::WALKTHROUGH_WORDS * 2, "Calls `madeUp`.", &["madeUp"])) {
+            DocVerdict::Accept(kept) => assert_eq!(kept.how_it_works, "Calls madeUp."),
+            other => panic!("expected the second answer to stand, got {other:?}"),
+        }
     }
 }

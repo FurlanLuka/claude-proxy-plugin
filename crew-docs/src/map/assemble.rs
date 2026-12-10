@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
-use crate::graph::entry_points::EntryPoint;
+use crate::graph::entry_points::{EntryPoint, EntryPointKind};
 use crate::graph::links::SignalMatch;
 use crate::graph::reach::{Corpus, Graph};
 use crate::map::model::{Link, State};
@@ -33,7 +33,9 @@ pub fn assemble(state: &mut State, input: &AssembleInput) {
     let mut last: BTreeMap<String, String> = BTreeMap::new();
     let mut deprecated: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
 
-    for ep in entry_points {
+    // A root is code nothing scanned calls, grouped by folder: where the script started reading, not a
+    // way into the product a reader could use.
+    for ep in entry_points.iter().filter(|ep| ep.kind != EntryPointKind::Root) {
         for &seed in &ep.seeds {
             if let Some(slug) = &owners[seed] {
                 eps.entry(slug.clone()).or_default().insert(ep.label.clone());

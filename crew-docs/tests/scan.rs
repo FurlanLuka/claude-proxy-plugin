@@ -193,6 +193,9 @@ fn failures_retry_once_then_turn_red_and_the_next_run_retries_only_those() {
     let export_calls: Vec<u32> = llm.calls().iter().filter(|c| c.key == export && c.task == Task::Writer).map(|c| c.max_tokens).collect();
     assert_eq!(export_calls.len(), 2);
     assert_eq!(export_calls[1], export_calls[0] * 2);
+    // Cut off is not the writer's fault: it is asked the same thing again, not told to write less.
+    let export_prompts: Vec<String> = llm.calls().into_iter().filter(|c| c.key == export && c.task == Task::Writer).map(|c| c.prompt).collect();
+    assert_eq!(export_prompts[0], export_prompts[1]);
     assert!(llm.calls().iter().filter(|c| c.key == tasks_entry).nth(1).unwrap().prompt.contains("inventedFunction"));
 
     llm.clear_calls();
@@ -269,6 +272,38 @@ fn map_only_drafts_then_a_real_scan_runs_the_lead() {
     assert!(!state.sources[0].lead_pending);
     assert!(state.entries.values().all(|e| !e.provisional && e.doc == DocStatus::Written));
     assert!(state.entries.keys().all(|slug| slug.starts_with("e-")), "{:?}", state.entries.keys());
+}
+
+#[test]
+fn a_readable_first_doc_is_kept_when_the_second_answer_is_worse_or_never_arrives() {
+    let probe_fixture = Fixture::task_app();
+    scan(&probe_fixture.config(&["api"], 3), Some(&fake()));
+    let reminders = probe_fixture.owner("reminders.js#remindTask");
+    let tasks_entry = probe_fixture.owner("tasks.js#createTask");
+    let export = probe_fixture.owner("export.js#exportCsv");
+
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let llm = fake();
+    llm.fail(Task::Writer, &reminders, vec![Failure::BadAnswer, Failure::Error(LlmError::Refused("x".into()))]);
+    llm.fail(Task::Writer, &tasks_entry, vec![Failure::BadAnswer, Failure::Error(LlmError::Transport("reset".into()))]);
+    llm.fail(Task::Writer, &export, vec![Failure::Error(LlmError::Truncated), Failure::Error(LlmError::Truncated)]);
+
+    let summary = scan(&config, Some(&llm));
+    let state = fixture.state();
+
+    for slug in [&reminders, &tasks_entry] {
+        let entry = &state.entries[slug];
+
+        assert_eq!(entry.doc, DocStatus::Written, "{slug}");
+        assert_eq!(entry.what_it_does.as_deref(), Some("Made up."));
+        // The name it made up stays as plain text: the doc does not present it as this entry's code.
+        assert_eq!(entry.how_it_works.as_deref(), Some("Calls inventedFunction."));
+    }
+
+    assert_eq!(summary.failed, 1);
+    assert_eq!(state.entries[&export].doc, DocStatus::Failed);
+    assert!(state.entries[&export].error.as_deref().unwrap().contains("cut off"));
 }
 
 #[test]
@@ -363,7 +398,7 @@ fn network_errors_are_not_retried_by_the_writer_and_a_bad_key_stops_the_run() {
     let llm = fake();
     llm.fail(Task::Writer, &export, vec![Failure::Error(LlmError::Auth("revoked".into()))]);
     let quiet = |_: &str| {};
-    let error = crew_docs::pipeline::scan::run(&config, &crew_docs::pipeline::scan::ScanOptions { llm: Some(&llm), progress: &quiet, gate: None })
+    let error = crew_docs::pipeline::scan::run(&config, &crew_docs::pipeline::run::ScanOptions { llm: Some(&llm), progress: &quiet, gate: None, part_chars: None })
         .unwrap_err();
     let state = fixture.state();
 
@@ -473,7 +508,8 @@ fn a_repo_added_later_attaches_to_the_existing_map() {
 #[test]
 fn declining_the_estimate_spends_nothing_and_approving_asks_once() {
     use crew_docs::pipeline::cost::CostGate;
-    use crew_docs::pipeline::scan::{run, ScanOptions};
+    use crew_docs::pipeline::run::ScanOptions;
+    use crew_docs::pipeline::scan::run;
     use std::sync::Mutex;
 
     let quiet = |_: &str| {};
@@ -483,7 +519,7 @@ fn declining_the_estimate_spends_nothing_and_approving_asks_once() {
     let no = |_: &str| false;
     let gate = CostGate::new(0.0, &no);
 
-    let error = run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate) }).unwrap_err();
+    let error = run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None }).unwrap_err();
 
     assert!(format!("{error:#}").contains('$'), "{error:#}");
     assert!(llm.calls().is_empty());
@@ -495,7 +531,7 @@ fn declining_the_estimate_spends_nothing_and_approving_asks_once() {
         true
     };
     let gate = CostGate::new(0.0, &yes);
-    run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate) }).unwrap();
+    run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None }).unwrap();
 
     let asked = questions.lock().unwrap().clone();
     assert_eq!(asked.len(), 1, "the backfill is priced once, up front: {asked:?}");
@@ -514,6 +550,42 @@ fn include_maps_only_the_chosen_files() {
     let state = fixture.state();
     assert!(!state.units.is_empty());
     assert!(state.units.values().all(|u| u.path == "reminders.js"), "{:?}", state.units.keys().collect::<Vec<_>>());
+}
+
+#[test]
+fn a_route_file_goes_to_the_entry_most_of_its_handlers_belong_to() {
+    let fixture = Fixture::task_app();
+    scan(&fixture.config(&["api"], 3), Some(&fake()));
+
+    // Two of its four routes start in the tasks feature; reminders and export have one each.
+    assert_eq!(fixture.owner("routes.js#"), fixture.owner("tasks.js#createTask"));
+}
+
+#[test]
+fn a_map_of_drafts_says_so_in_its_overview() {
+    let fixture = Fixture::task_app();
+    scan(&fixture.config(&["api"], 3), None);
+    let overview = path_text(&fixture.output().join("overview.md"));
+
+    assert!(overview.contains("## Not mapped yet"), "{overview}");
+    assert!(!overview.contains("](features/"), "{overview}");
+}
+
+#[test]
+fn a_narrower_include_on_an_existing_map_is_refused_and_deletes_nothing() {
+    let fixture = Fixture::task_app();
+    let mut config = fixture.config(&["api"], 1);
+    scan(&config, None);
+    let before = fixture.state().units.len();
+
+    config.sources[0].include = vec!["reminders.js".into()];
+    let quiet = |_: &str| {};
+    let error = crew_docs::pipeline::scan::run(&config, &crew_docs::pipeline::run::ScanOptions { llm: None, progress: &quiet, gate: None, part_chars: None })
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("Scanning would delete their docs"), "{error}");
+    assert_eq!(fixture.state().units.len(), before);
 }
 
 #[test]

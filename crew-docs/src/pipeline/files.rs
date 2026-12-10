@@ -19,7 +19,7 @@ const GENERATED_SUFFIXES: &[&str] = &[
 
 const SECRET_GLOBS: &[&str] = &[
     "**/.env", "**/.env.*", "**/*.pem", "**/*.key", "**/id_rsa*", "**/id_ed25519*", "**/*.p12", "**/*.pfx",
-    "**/credentials*", "**/*secret*.*", "**/*.keystore",
+    "**/credentials*", "**/*secret*.*", "**/*.keystore", "**/.npmrc", "**/.netrc", "**/*.tfvars",
 ];
 
 /// Decides which tracked files are code worth mapping. Secrets are never read, let alone sent to a model.
@@ -121,6 +121,9 @@ fn contains_secret(bytes: &[u8]) -> bool {
             r"|\bgh[pousr]_[A-Za-z0-9]{30,}",
             r"|\bxox[baprs]-[A-Za-z0-9-]{10,}",
             r"|\bAIza[0-9A-Za-z_-]{35}",
+            r"|\b[sr]k_(?:live|test)_[A-Za-z0-9]{16,}",
+            r"|\bnpm_[A-Za-z0-9]{36}\b",
+            r"|\beyJ[A-Za-z0-9_-]{15,}\.eyJ[A-Za-z0-9_-]{15,}\.[A-Za-z0-9_-]{10,}",
         ))
         .expect("secret regex")
     })
@@ -177,5 +180,12 @@ mod tests {
         assert_eq!(FileFilter::skip_by_content(b"KEY = 'sk-ant-api03-abcdefghijklmnopqrstuvwxyz'\n"), Some("contains a secret"));
         assert_eq!(FileFilter::skip_by_content(b"const k = `-----BEGIN RSA PRIVATE KEY-----`"), Some("contains a secret"));
         assert_eq!(FileFilter::skip_by_content(b"aws = 'AKIAABCDEFGHIJKLMNOP'"), Some("contains a secret"));
+        assert_eq!(FileFilter::skip_by_content(b"pay = 'sk_live_abcdefghijklmnop1234'"), Some("contains a secret"));
+        assert_eq!(
+            FileFilter::skip_by_content(b"t = 'eyJhbGciOiJIUzI1NiIsInR5cCI6.eyJzdWIiOiIxMjM0NTY3ODkw.SflKxwRJSMeKKF2QT4fw'"),
+            Some("contains a secret")
+        );
+        assert_eq!(FileFilter::skip_by_content(b"const risk_level = 'sk_test'
+"), None);
     }
 }

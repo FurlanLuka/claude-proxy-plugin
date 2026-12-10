@@ -7,7 +7,8 @@ use crew_docs::config::{Config, Models, Source};
 use crew_docs::git::test_support::{commit_files, init_repo, run};
 use crew_docs::map::model::State;
 use crew_docs::map::store;
-use crew_docs::pipeline::scan::{self, ScanOptions, ScanSummary};
+use crew_docs::pipeline::run::ScanOptions;
+use crew_docs::pipeline::scan::{self, ScanSummary};
 use crew_docs::testing::{Call, ScriptedLlm};
 
 pub const TASK_APP: &[(&str, &str)] = &[
@@ -102,7 +103,7 @@ impl Fixture {
 
 pub fn scan(config: &Config, llm: Option<&dyn Llm>) -> ScanSummary {
     let quiet = |_: &str| {};
-    scan::run(config, &ScanOptions { llm, progress: &quiet, gate: None }).unwrap()
+    scan::run(config, &ScanOptions { llm, progress: &quiet, gate: None, part_chars: None }).unwrap()
 }
 
 pub fn writer_keys(calls: &[Call]) -> Vec<String> {

@@ -22,6 +22,13 @@ pub enum EntryPointKind {
     Root,
 }
 
+impl EntryPointKind {
+    /// Found on a line that registers a handler written elsewhere, not on the handler itself.
+    pub fn registers(self) -> bool {
+        matches!(self, Self::Route | Self::Job | Self::Cli)
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct EntryPoint {
     pub kind: EntryPointKind,
@@ -59,10 +66,28 @@ fn job_re() -> &'static Regex {
     static RE: OnceLock<Regex> = OnceLock::new();
     RE.get_or_init(|| {
         Regex::new(
-            r"\b(cron|schedule|scheduleJob|setInterval|add_job|periodic_task|crontab|Cron|Scheduled|BGTaskScheduler|WorkManager)\s*[(.{]",
+            // A call, a decorator or a scheduler type: `goal.schedule.start` is a field, not a job.
+            r"\b(cron\.\w+|schedule\.every|schedule|scheduleJob|scheduled_job|setInterval|add_job|periodic_task|crontab)\s*\(|@(Cron|Scheduled)\b|\b(BGTaskScheduler|WorkManager)\b",
         )
         .expect("job regex")
     })
+}
+
+/// Whether `at` sits inside a quoted string on this line: an import path such as
+/// `'./schedule/schedule.controller'` mentions a job word without starting a job.
+fn in_string(line: &str, at: usize) -> bool {
+    ['\'', '"', '`'].iter().any(|&quote| line[..at].matches(quote).count() % 2 == 1)
+}
+
+/// A job word is a job where it is called: not inside a string, and not where a function of that
+/// name is declared.
+fn starts_a_job(line: &str, at: usize) -> bool {
+    let before = line[..at].trim_end();
+    let declares = ["function", "def", "func", "fn", "async"].iter().any(|keyword| before.ends_with(keyword));
+    // `schedule(task) {` at the start of a line is a method of that name being written.
+    let method = before.is_empty() && line.trim_end().ends_with('{') && !line.contains(';');
+
+    !in_string(line, at) && !declares && !method
 }
 
 fn cli_re() -> &'static Regex {
@@ -184,10 +209,10 @@ fn detect_in_file(corpus: &Corpus, names: &NameIndex, fi: usize, found: &mut Vec
             continue;
         }
 
-        if let Some(caps) = job_re().captures(line) {
+        if let Some(caps) = job_re().captures(line).filter(|c| starts_a_job(line, c.get(0).expect("match").start())) {
             found.push(EntryPoint {
                 kind: EntryPointKind::Job,
-                label: format!("job {} ({}:{})", &caps[1], file.path, line_no + 1),
+                label: format!("job {} ({}:{})", caps.iter().skip(1).flatten().next().map_or("", |m| m.as_str()), file.path, line_no + 1),
                 source: file.source.clone(),
                 path: file.path.clone(),
                 route: None,
@@ -306,7 +331,7 @@ fn seeds_for_line(
     let owner_is_container = owner == 0
         || matches!(
             file.units[owner].kind,
-            UnitKind::Class | UnitKind::Interface | UnitKind::Module
+            UnitKind::Class | UnitKind::Interface | UnitKind::Module | UnitKind::Extension
         );
 
     for offset in (1..=3).filter(|_| owner_is_container) {
@@ -417,7 +442,7 @@ fn conforms_to_view(line: &str) -> bool {
 fn with_members(corpus: &Corpus, index: usize) -> Vec<usize> {
     let unit = corpus.unit(index);
 
-    if !matches!(unit.kind, UnitKind::Class | UnitKind::Interface | UnitKind::Module) {
+    if !matches!(unit.kind, UnitKind::Class | UnitKind::Interface | UnitKind::Module | UnitKind::Extension) {
         return vec![index];
     }
 
@@ -521,7 +546,11 @@ fn roots(corpus: &Corpus, graph: &Graph, source: &str) -> Vec<EntryPoint> {
 /// Code nothing in the scanned files calls, but that calls other code: handlers registered by a
 /// framework, tools listed in a registry, code whose caller was left out of the scan. Without these
 /// as starting points whole modules would look dead.
-pub fn unreached_roots(corpus: &Corpus, graph: &Graph, reached: &HashSet<usize>) -> Vec<EntryPoint> {
+///
+/// A file's top level that only registers routes, jobs or commands is not such code: `found` already
+/// starts from each registration, and the file goes to the entry most of its handlers belong to.
+pub fn unreached_roots(corpus: &Corpus, graph: &Graph, reached: &HashSet<usize>, found: &[EntryPoint]) -> Vec<EntryPoint> {
+    let wiring = wiring_files(corpus, graph, found);
     // One starting point per folder: forty uncalled tool handlers in one folder are one way in (the
     // registry that lists them), not forty.
     let mut by_folder: BTreeMap<(String, String), Vec<usize>> = BTreeMap::new();
@@ -533,7 +562,7 @@ pub fn unreached_roots(corpus: &Corpus, graph: &Graph, reached: &HashSet<usize>)
             && matches!(unit.kind, UnitKind::Function | UnitKind::Class | UnitKind::File)
             && graph.incoming[i].iter().all(|&from| corpus.unit(from).is_test);
 
-        if !is_root {
+        if !is_root || wiring.contains(&i) {
             continue;
         }
 
@@ -564,6 +593,74 @@ pub fn unreached_roots(corpus: &Corpus, graph: &Graph, reached: &HashSet<usize>)
             }
         })
         .collect()
+}
+
+/// The top levels of files that only wire handlers up: files with a route, job or command
+/// registration, and files whose top level mounts such a file (`router.use('/v1', tasksRouter)`). A
+/// top level that writes a handler inline is the handler's code, and is not wiring.
+pub fn wiring_files(corpus: &Corpus, graph: &Graph, found: &[EntryPoint]) -> HashSet<usize> {
+    let registers: HashSet<(&str, &str)> = found
+        .iter()
+        .filter(|e| e.kind.registers())
+        .map(|e| (e.source.as_str(), e.path.as_str()))
+        .collect();
+    let tops: Vec<usize> = (0..corpus.len())
+        .filter(|&i| corpus.unit(i).kind == UnitKind::File && !writes_a_function(corpus, i))
+        .collect();
+    let mut wiring: HashSet<usize> = tops
+        .iter()
+        .copied()
+        .filter(|&i| registers.contains(&(corpus.unit(i).source.as_str(), corpus.unit(i).path.as_str())))
+        .collect();
+
+    loop {
+        let mounting: Vec<usize> = tops
+            .iter()
+            .copied()
+            .filter(|i| !wiring.contains(i) && !graph.out[*i].is_empty() && graph.out[*i].iter().all(|to| wiring.contains(to)))
+            .collect();
+
+        if mounting.is_empty() {
+            return wiring;
+        }
+
+        wiring.extend(mounting);
+    }
+}
+
+fn inline_function_re() -> &'static Regex {
+    static RE: OnceLock<Regex> = OnceLock::new();
+    RE.get_or_init(|| Regex::new(r"=>|\bfunction\s*\*?\s*\w*\s*\(|\blambda\b|\bfunc\s*\(").expect("inline function regex"))
+}
+
+/// Whether a file's top level holds a function written in place (`app.get('/x', (req, res) => …)`).
+fn writes_a_function(corpus: &Corpus, top: usize) -> bool {
+    let file = corpus.file_of(top);
+
+    file.text
+        .lines()
+        .zip(&file.line_owner)
+        .any(|(line, &owner)| owner == 0 && !declares_a_type(line) && inline_function_re().is_match(line))
+}
+
+/// `type Handler = (req: Request) => void` describes a function; it does not write one.
+fn declares_a_type(line: &str) -> bool {
+    let line = line.trim_start().trim_start_matches("export ").trim_start_matches("declare ");
+
+    line.starts_with("type ") || line.starts_with("interface ")
+}
+
+/// A registration whose handler is not in the scanned code (left out by `include`, or in a package)
+/// starts nothing here: its route is outside the map. Without this, every such route would start at
+/// the file that registers it and the registrations would be grouped into an entry of their own.
+pub fn drop_unscanned_handlers(corpus: &Corpus, graph: &Graph, found: &mut [EntryPoint]) {
+    let wiring = wiring_files(corpus, graph, found);
+
+    for ep in found.iter_mut().filter(|ep| ep.kind.registers()) {
+        if ep.seeds.iter().all(|seed| wiring.contains(seed)) {
+            ep.seeds.clear();
+        }
+    }
 }
 
 fn dedupe(found: Vec<EntryPoint>) -> Vec<EntryPoint> {
@@ -671,6 +768,81 @@ mod tests {
     }
 
     #[test]
+    fn route_files_and_the_files_that_mount_them_are_wiring_not_unreached_code() {
+        let c = corpus(&[
+            ("api", "handlers.ts", "export function listTasks() {\n  return load()\n}\nfunction load() {}\n"),
+            ("api", "routes/tasks.ts", "import { listTasks } from '../handlers'\nexport const tasks = Router()\ntasks.get('/tasks', listTasks)\n"),
+            ("api", "routes/index.ts", "import { tasks } from './tasks'\nrouter.use('/v1', tasks)\n"),
+        ]);
+        let names = NameIndex::new(&c);
+        let graph = build_graph(&c, &names);
+        let found = detect(&c, &graph, &names, &[]);
+        let wiring = wiring_files(&c, &graph, &found);
+
+        assert!(wiring.iter().any(|&i| c.unit(i).path == "routes/tasks.ts"));
+        assert!(wiring.iter().any(|&i| c.unit(i).path == "routes/index.ts"));
+
+        // A file of constants registers nothing and mounts nothing; a type that describes a handler
+        // does not make a route file the handler's code.
+        let c = corpus(&[
+            ("api", "handlers.ts", "export function listTasks() {}\n"),
+            ("api", "limits.ts", "export const MAX = 3\n"),
+            ("api", "typed.ts", "import { listTasks } from './handlers'\nexport type Handler = (req: Request) => void\nrouter.get('/tasks', listTasks)\n"),
+        ]);
+        let graph = build_graph(&c, &NameIndex::new(&c));
+        let found = detect(&c, &graph, &NameIndex::new(&c), &[]);
+        let wiring: Vec<&str> = wiring_files(&c, &graph, &found).into_iter().map(|i| c.unit(i).path.as_str()).collect();
+
+        assert_eq!(wiring, vec!["typed.ts"]);
+        assert!(unreached_roots(&c, &graph, &HashSet::new(), &found).iter().all(|e| !e.path.starts_with("routes/tasks")));
+    }
+
+    #[test]
+    fn a_route_whose_handler_was_not_scanned_starts_nothing() {
+        let c = corpus(&[
+            ("api", "handlers.ts", "export function listTasks() {}\n"),
+            (
+                "api",
+                "routes.ts",
+                "import { listTasks } from './handlers'\nimport { listUsers } from '@/users/handlers'\nrouter.get('/tasks', listTasks)\nrouter.get('/users', listUsers)\n",
+            ),
+            ("api", "inline.ts", "app.get('/ping', (req, res) => {\n  res.send('pong')\n})\n"),
+        ]);
+        let names = NameIndex::new(&c);
+        let graph = build_graph(&c, &names);
+        let mut found = detect(&c, &graph, &names, &[]);
+        drop_unscanned_handlers(&c, &graph, &mut found);
+        let seeds = |label: &str| found.iter().find(|e| e.label == label).map(|e| e.seeds.clone()).unwrap();
+
+        assert_eq!(seeds("GET /tasks"), vec![idx(&c, "listTasks")]);
+        assert!(seeds("GET /users").is_empty());
+        assert_eq!(seeds("GET /ping").len(), 1, "a handler written in place is the route's code");
+    }
+
+    #[test]
+    fn a_job_word_inside_an_import_path_is_not_a_job() {
+        let c = corpus(&[(
+            "api",
+            "routes.ts",
+            "import { getSchedule } from '@/modules/schedule/schedule.controller.js';\nexport const x = getSchedule;\n",
+        )]);
+
+        assert!(detect_all(&c, &[]).iter().all(|e| e.kind != EntryPointKind::Job));
+
+        let declared = corpus(&[("api", "jobs.ts", "export function schedule(task) {\n  queue.push(task)\n}\n")]);
+
+        assert!(detect_all(&declared, &[]).iter().all(|e| e.kind != EntryPointKind::Job));
+
+        let method = corpus(&[("api", "queue.ts", "class Queue {\n  schedule(task) {\n    this.items.push(task)\n  }\n}\n")]);
+
+        assert!(detect_all(&method, &[]).iter().all(|e| e.kind != EntryPointKind::Job));
+
+        let field = corpus(&[("web", "goal.ts", "export function start(goal) {\n  return goal.schedule.start\n}\n")]);
+
+        assert!(detect_all(&field, &[]).iter().all(|e| e.kind != EntryPointKind::Job));
+    }
+
+    #[test]
     fn jobs_main_and_cli_are_found() {
         let c = corpus(&[
             ("cli", "main.go", "package main\nfunc main() {\n  run()\n}\nfunc run() {}\n"),
@@ -684,7 +856,11 @@ mod tests {
             .collect();
 
         assert!(kinds.contains(&(EntryPointKind::Main, "main (main.go)".into())));
-        assert!(kinds.iter().any(|(k, _)| *k == EntryPointKind::Job));
+        assert!(kinds.contains(&(EntryPointKind::Job, "job cron.schedule (jobs.ts:2)".into())), "{kinds:?}");
+
+        let python = corpus(&[("api", "jobs.py", "def send_due():\n    pass\n\nschedule.every(10).minutes.do(send_due)\n")]);
+
+        assert!(detect_all(&python, &[]).iter().any(|e| e.kind == EntryPointKind::Job));
         assert!(kinds.contains(&(EntryPointKind::Cli, "command sync".into())));
     }
 

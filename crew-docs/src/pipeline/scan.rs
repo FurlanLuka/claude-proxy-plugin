@@ -1,41 +1,35 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
-use anyhow::{bail, Context, Result};
+use anyhow::{bail, Result};
 use tracing::{info, warn};
 
 use crate::agents::lead;
 use crate::agents::llm::{Effort, Llm, LlmRequest, Task};
-use crate::agents::reconcile;
 use crate::agents::rename;
 use crate::config::Config;
 use crate::git;
-use crate::graph::candidates::{self, Candidate, CandidateKind, GroupInput, LeftoverKind};
+use crate::graph::candidates::{self, CandidateKind, GroupInput, LeftoverKind};
 use crate::graph::entry_points::{self, EntryPoint};
-use crate::graph::links::{self, SignalKind, SignalMatch};
+use crate::graph::links;
 use crate::graph::routes;
 use crate::graph::reach::{self, build_graph, Corpus, Graph, NameIndex};
 use crate::map::assemble::{self, AssembleInput};
 use crate::map::catchup;
 use crate::map::coverage;
-use crate::map::decisions::{self, CandidateInfo, Evidence, Plan};
+use crate::map::decisions::{self, CandidateInfo, Plan};
 use crate::map::model::{RunStatus, State, TokenDay};
 use crate::map::store;
-use crate::parse::units::{UnitParser, TOP_LEVEL};
-use crate::pipeline::cost::{self, CostGate};
+use crate::parse::units::UnitParser;
+use crate::pipeline::cost;
+use crate::map::evidence::{candidate_info, matches_by_unit};
+use crate::pipeline::boundaries::decide;
 use crate::pipeline::files::FileFilter;
+use crate::pipeline::lock::Lock;
+use crate::pipeline::run::{save, set_phase, Head, Progress, ScanOptions, Snapshot};
 use crate::pipeline::write;
-use crate::util::{now_ms, today};
+use crate::util::today;
 
-pub type Progress<'a> = &'a (dyn Fn(&str) + Sync);
-
-pub struct ScanOptions<'a> {
-    /// `None` maps without any model call (`--map-only`).
-    pub llm: Option<&'a dyn Llm>,
-    pub progress: Progress<'a>,
-    /// Asks before spending; `None` spends without asking (tests, evals).
-    pub gate: Option<&'a CostGate<'a>>,
-}
 
 #[derive(Debug, Default, Clone, PartialEq)]
 pub struct ScanSummary {
@@ -46,24 +40,6 @@ pub struct ScanSummary {
     pub input_tokens: u64,
     pub output_tokens: u64,
     pub coverage_percent: f64,
-}
-
-/// Everything parsed from the sources at their current heads, shared by the mapping and writing steps.
-pub struct Snapshot {
-    pub corpus: Corpus,
-    pub graph: Graph,
-    pub entry_points: Vec<EntryPoint>,
-    pub reach: Vec<Vec<usize>>,
-    pub matches: Vec<SignalMatch>,
-    pub heads: Vec<Head>,
-}
-
-#[derive(Debug, Clone)]
-pub struct Head {
-    pub source: String,
-    pub branch: String,
-    pub commit: String,
-    pub previous: Option<String>,
 }
 
 /// One run: a full scan on an empty output folder, a catch-up on an existing map. Same steps either way;
@@ -187,15 +163,6 @@ fn check_write_cost(state: &State, config: &Config, options: &ScanOptions) -> Re
     gate.check(&format!("writing {} docs", pending.len()), dollars)
 }
 
-pub fn save(output: &Path, state: &mut State) -> Result<()> {
-    state.run.updated_ms = now_ms();
-    store::save_state(output, state)
-}
-
-fn set_phase(output: &Path, state: &mut State, phase: &str) -> Result<()> {
-    state.run.phase = phase.into();
-    save(output, state)
-}
 
 fn write_gitignore(output: &Path) -> Result<()> {
     let path = output.join(".gitignore");
@@ -221,7 +188,8 @@ pub fn read_sources(config: &Config, state: &mut State, progress: Progress) -> R
 
     for source in &config.sources {
         let commit = git::resolve_commit(&source.path, &source.branch)?;
-        let previous = state.sources.iter().find(|s| s.name == source.name).and_then(|s| s.last_commit.clone());
+        let previous = state.sources.iter().find(|s| s.name == source.name).and_then(|s| s.last_commit.clone())
+            .filter(|commit| crate::util::is_commit_id(commit));
         progress(&format!("scanning {} @ {} ({})", source.name, source.branch, &commit[..commit.len().min(8)]));
 
         if let Some(previous) = previous.as_deref().filter(|p| *p != commit) {
@@ -240,7 +208,18 @@ pub fn read_sources(config: &Config, state: &mut State, progress: Progress) -> R
             .map(|p| p.to_string_lossy().replace('\\', "/"));
         let filter = FileFilter::new(&config.exclude, &source.include, output_prefix)?;
         let tree = git::list_files(&source.path, &commit)?;
-        let wanted: Vec<_> = tree.iter().filter(|f| filter.skip_by_path(&f.path, f.size).is_none()).collect();
+        let mut skipped: BTreeMap<&'static str, usize> = BTreeMap::new();
+        let wanted: Vec<_> = tree
+            .iter()
+            .filter(|f| match filter.skip_by_path(&f.path, f.size) {
+                Some(reason) => {
+                    *skipped.entry(reason).or_default() += 1;
+                    false
+                }
+                None => true,
+            })
+            .collect();
+        refuse_narrower_scope(state, &source.name, &tree, &filter)?;
         let blobs: Vec<String> = wanted.iter().map(|f| f.blob.clone()).collect();
         let contents = git::read_blobs(&source.path, &blobs)?;
         let mut parsed = 0usize;
@@ -248,7 +227,8 @@ pub fn read_sources(config: &Config, state: &mut State, progress: Progress) -> R
         for file in wanted {
             let Some(bytes) = contents.get(&file.blob) else { continue };
 
-            if FileFilter::skip_by_content(bytes).is_some() {
+            if let Some(reason) = FileFilter::skip_by_content(bytes) {
+                *skipped.entry(reason).or_default() += 1;
                 continue;
             }
 
@@ -256,7 +236,7 @@ pub fn read_sources(config: &Config, state: &mut State, progress: Progress) -> R
             parsed += 1;
         }
 
-        info!(source = %source.name, files = parsed, tracked = tree.len(), "source parsed");
+        info!(source = %source.name, files = parsed, tracked = tree.len(), skipped = ?skipped, "source parsed");
         heads.push(Head { source: source.name.clone(), branch: source.branch.clone(), commit, previous });
     }
 
@@ -264,9 +244,10 @@ pub fn read_sources(config: &Config, state: &mut State, progress: Progress) -> R
     let names = NameIndex::new(&corpus);
     let graph = build_graph(&corpus, &names);
     let mut entry_points = entry_points::detect(&corpus, &graph, &names, &config.entry_points);
+    entry_points::drop_unscanned_handlers(&corpus, &graph, &mut entry_points);
     let mut reach = reach_all(&corpus, &graph, &entry_points);
     let reached: HashSet<usize> = reach.iter().flatten().copied().collect();
-    let roots = entry_points::unreached_roots(&corpus, &graph, &reached);
+    let roots = entry_points::unreached_roots(&corpus, &graph, &reached, &entry_points);
 
     if !roots.is_empty() {
         let first = entry_points.len();
@@ -289,6 +270,26 @@ pub fn read_sources(config: &Config, state: &mut State, progress: Progress) -> R
     let matches = links::cross_source_matches(&corpus, &entry_points, &routes::called_routes(&corpus));
 
     Ok(Snapshot { corpus, graph, entry_points, reach, matches, heads })
+}
+
+/// A map made from more of a source than this run would read must not be caught up by it: every
+/// file left out now would count as deleted, and the docs written for it would be removed.
+fn refuse_narrower_scope(state: &State, source: &str, tree: &[git::TreeFile], filter: &FileFilter) -> Result<()> {
+    let mapped: HashSet<&str> = state.units.values().filter(|u| u.source == source).map(|u| u.path.as_str()).collect();
+    let left_out: Vec<&str> = tree
+        .iter()
+        .filter(|f| mapped.contains(f.path.as_str()))
+        .filter(|f| matches!(filter.skip_by_path(&f.path, f.size), Some("outside include" | "excluded by config")))
+        .map(|f| f.path.as_str())
+        .collect();
+
+    match left_out.first() {
+        None => Ok(()),
+        Some(example) => bail!(
+            "{source}: this map covers {} files that `include` and `exclude` now leave out (for example {example}). Scanning would delete their docs. Scan with the scope the map was made with, or give a partial scan its own output folder.",
+            left_out.len()
+        ),
+    }
 }
 
 fn reach_all(corpus: &Corpus, graph: &Graph, entry_points: &[EntryPoint]) -> Vec<Vec<usize>> {
@@ -487,154 +488,6 @@ fn check_lead_cost(
     )
 }
 
-fn matches_by_unit(matches: &[SignalMatch]) -> HashMap<usize, Vec<&SignalMatch>> {
-    let mut by_unit: HashMap<usize, Vec<&SignalMatch>> = HashMap::new();
-
-    for m in matches {
-        by_unit.entry(m.a).or_default().push(m);
-        by_unit.entry(m.b).or_default().push(m);
-    }
-
-    by_unit
-}
-
-const EVIDENCE_ENTRIES: usize = 6;
-const REASONS_PER_ENTRY: usize = 3;
-const SYMBOLS_PER_FILE: usize = 8;
-const FILES_WITH_SYMBOLS: usize = 80;
-
-/// One thing a candidate shares with an entry: the kind of link, whether it holds only through code
-/// the candidate calls, and the shared value.
-type SharedLink = (SignalKind, bool, String);
-
-/// How far below a candidate a link still speaks for it: screen → data hook → API function.
-const THROUGH_DEPTH: usize = 3;
-/// Code with more callers than this serves everyone (a session lookup, the current organization) and
-/// says nothing about which feature a caller belongs to.
-const THROUGH_MAX_CALLERS: usize = 8;
-
-/// The code a candidate calls outside itself, a few steps down, leaving out what everything calls.
-fn called_below(corpus: &Corpus, graph: &Graph, candidate: &Candidate) -> BTreeSet<usize> {
-    let own: BTreeSet<usize> = candidate.units.iter().copied().collect();
-    let mut found: BTreeSet<usize> = BTreeSet::new();
-    let mut frontier: Vec<usize> = candidate.units.clone();
-
-    for _ in 0..THROUGH_DEPTH {
-        let mut next = Vec::new();
-
-        for &from in &frontier {
-            for &to in &graph.exact_out[from] {
-                let specific = graph.incoming[to].len() <= THROUGH_MAX_CALLERS;
-
-                if specific && !own.contains(&to) && corpus.unit(to).source == candidate.source && found.insert(to) {
-                    next.push(to);
-                }
-            }
-        }
-
-        frontier = next;
-    }
-
-    found
-}
-
-fn candidate_info(
-    corpus: &Corpus,
-    graph: &Graph,
-    entry_points: &[EntryPoint],
-    candidate: &Candidate,
-    state: &State,
-    by_unit: &HashMap<usize, Vec<&SignalMatch>>,
-) -> CandidateInfo {
-    let mut files = BTreeSet::new();
-    let mut per_file: BTreeMap<String, Vec<String>> = BTreeMap::new();
-    // entry → what it shares with this candidate (and whether only through code it calls), strongest
-    // kind of link first
-    let mut shared: BTreeMap<String, BTreeSet<SharedLink>> = BTreeMap::new();
-    let mut lines = 0u32;
-
-    for &u in &candidate.units {
-        let unit = corpus.unit(u);
-        files.insert(unit.path.clone());
-        lines += unit.own_lines;
-
-        if unit.name != TOP_LEVEL {
-            let names = per_file.entry(unit.path.clone()).or_default();
-
-            if names.len() < SYMBOLS_PER_FILE {
-                names.push(unit.qualified.clone());
-            }
-        }
-
-        for m in by_unit.get(&u).into_iter().flatten() {
-            let other = if m.a == u { m.b } else { m.a };
-            let Some(entry) = state.units.get(&corpus.unit(other).id).and_then(|r| r.entry.clone()) else { continue };
-            shared.entry(entry).or_default().insert((m.kind, false, m.value.clone()));
-        }
-    }
-
-    // A screen rarely makes its own requests: it calls an API function or a data hook that does. The
-    // routes and events that code shares with an entry speak for the screen too.
-    for u in called_below(corpus, graph, candidate) {
-        for m in by_unit.get(&u).into_iter().flatten().filter(|m| matches!(m.kind, SignalKind::Route | SignalKind::WireName)) {
-            let other = if m.a == u { m.b } else { m.a };
-            let Some(entry) = state.units.get(&corpus.unit(other).id).and_then(|r| r.entry.clone()) else { continue };
-            let links = shared.entry(entry).or_default();
-
-            if !links.contains(&(m.kind, false, m.value.clone())) {
-                links.insert((m.kind, true, m.value.clone()));
-            }
-        }
-    }
-
-    // The entries with the strongest and most links first, a few reasons each: ten routes to one entry
-    // must not hide that another entry is linked too.
-    let mut ranked: Vec<(&String, &BTreeSet<SharedLink>)> = shared.iter().collect();
-    ranked.sort_by_key(|(entry, links)| (links.iter().next().map(|(kind, _, _)| *kind), std::cmp::Reverse(links.len()), *entry));
-    let evidence: Vec<Evidence> = ranked
-        .into_iter()
-        .take(EVIDENCE_ENTRIES)
-        .map(|(entry, links)| {
-            let mut reasons: Vec<String> = links
-                .iter()
-                .take(REASONS_PER_ENTRY)
-                .map(|(kind, through, value)| match through {
-                    true => format!("{} (through code it calls)", kind.reason(value)),
-                    false => kind.reason(value),
-                })
-                .collect();
-
-            if links.len() > REASONS_PER_ENTRY {
-                reasons.push(format!("and {} more", links.len() - REASONS_PER_ENTRY));
-            }
-
-            Evidence { entry: entry.clone(), reason: reasons.join("; ") }
-        })
-        .collect();
-
-    let symbols = per_file
-        .into_iter()
-        .take(FILES_WITH_SYMBOLS)
-        .map(|(file, names)| format!("{file}: {}", names.join(", ")))
-        .collect();
-    let eps: Vec<&EntryPoint> = candidate.entry_points.iter().map(|&e| &entry_points[e]).collect();
-
-    CandidateInfo {
-        id: candidate.id.clone(),
-        source: candidate.source.clone(),
-        kind: candidate.kind,
-        unit_ids: candidate.units.iter().map(|&u| corpus.unit(u).id.clone()).collect(),
-        lines,
-        files: files.into_iter().collect(),
-        entry_points: eps.iter().map(|e| e.label.clone()).collect(),
-        routes: eps.iter().filter_map(|e| e.route.clone()).collect(),
-        symbols,
-        directory: candidate.directory.clone(),
-        part_of: candidate.part_of.clone(),
-        evidence,
-    }
-}
-
 /// Dead code needs no decision; other leftovers only when something about them is new.
 fn needs_decision(candidate: &CandidateInfo, state: &State) -> bool {
     match candidate.kind {
@@ -645,197 +498,6 @@ fn needs_decision(candidate: &CandidateInfo, state: &State) -> bool {
             .iter()
             .all(|id| state.units.get(id).is_some_and(|u| u.leftover == Some(kind))),
     }
-}
-
-fn decide(
-    state: &mut State,
-    config: &Config,
-    options: &ScanOptions,
-    source: &str,
-    branch: &str,
-    open: &[CandidateInfo],
-) -> Result<()> {
-    let Some(llm) = options.llm else {
-        apply_script(state, open)?;
-        state.source_mut(source, branch).lead_pending = true;
-        return Ok(());
-    };
-
-    let mut pending = false;
-    let chunks = lead::chunk(open, lead::CHUNK_CHARS);
-    let total = chunks.len();
-    // Entries this source's parts have created so far, so a later part can join them.
-    let mut created: BTreeSet<String> = BTreeSet::new();
-
-    // Lead calls on a large repo run for minutes each, so the parts are decided side by side. Each sees
-    // the entries that existed before its batch; two parts that name the same capability are joined
-    // when their answers are applied, in order.
-    for (b, batch) in chunks.chunks(config.workers).enumerate() {
-        let first = b * config.workers + 1;
-        let phase = match (total, batch.len()) {
-            (1, _) => format!("drawing boundaries: {source}"),
-            (_, 1) => format!("drawing boundaries: {source}, part {first} of {total}"),
-            (_, n) => format!("drawing boundaries: {source}, parts {first} to {} of {total}", first + n - 1),
-        };
-        (options.progress)(&phase);
-        set_phase(&config.output, state, &phase)?;
-
-        let existing = lead::existing_entries(state);
-        let answers: Vec<LeadAnswer> = {
-            let (snapshot, existing): (&State, &[lead::ExistingEntry]) = (state, &existing);
-
-            std::thread::scope(|scope| {
-                let calls: Vec<_> = batch
-                    .iter()
-                    .map(|chunk| scope.spawn(move || ask_lead(snapshot, existing, llm, config, source, chunk)))
-                    .collect();
-
-                calls.into_iter().map(|call| call.join().expect("lead call panicked")).collect()
-            })
-        };
-
-        for (chunk, answer) in batch.iter().zip(answers) {
-            state.add_tokens(&today(), answer.input, answer.output);
-
-            match answer.decision.and_then(|decision| {
-                decisions::settle(&decision, chunk, state, &created)
-                    .map_err(|errors| anyhow::anyhow!("decision no longer fits the map: {}", errors.join("; ")))
-            }) {
-                Ok(plan) => {
-                    created.extend(plan.entries.iter().filter(|e| !e.existing).map(|e| e.slug.clone()));
-                    decisions::apply(state, &plan, chunk, false);
-                }
-                Err(e) => {
-                    warn!(source, error = %e, "lead failed twice; using the script's draft for now");
-                    (options.progress)(&format!("{source}: lead failed ({e}); kept the script's draft, the next scan retries"));
-                    apply_script(state, chunk)?;
-                    pending = true;
-                }
-            }
-        }
-    }
-
-    if total > 1 && created.len() > 1 {
-        reconcile(state, config, options, llm, source, &created)?;
-    }
-
-    state.source_mut(source, branch).lead_pending = pending;
-    Ok(())
-}
-
-/// The parts could not see each other: one short call looks over the entries they created, joins what
-/// two parts named differently and names what a part left with a placeholder. A failure changes nothing.
-fn reconcile(
-    state: &mut State,
-    config: &Config,
-    options: &ScanOptions,
-    llm: &dyn Llm,
-    source: &str,
-    created: &BTreeSet<String>,
-) -> Result<()> {
-    let phase = format!("drawing boundaries: {source}, joining the parts");
-    (options.progress)(&phase);
-    set_phase(&config.output, state, &phase)?;
-
-    let request = LlmRequest {
-        task: Task::Reconcile,
-        key: source.to_string(),
-        model: config.models.lead.clone(),
-        effort: Effort::Medium,
-        system: reconcile::SYSTEM.into(),
-        prompt: reconcile::prompt(state, created, &lead::product_names(state, source)),
-        schema: reconcile::schema(),
-        max_tokens: 8_000,
-    };
-
-    match llm.call(&request).map_err(anyhow::Error::from).and_then(|response| {
-        state.add_tokens(&today(), response.usage.input, response.usage.output);
-        reconcile::parse(response.value).map_err(|e| anyhow::anyhow!(e))
-    }) {
-        Ok(decided) => {
-            let skipped = decisions::reconcile(state, &decided, created);
-            info!(source, merges = decided.merges.len(), renames = decided.renames.len(), skipped = ?skipped, "parts joined");
-        }
-        Err(e) => warn!(source, error = %e, "joining the parts failed; entries stay as the parts drew them"),
-    }
-
-    Ok(())
-}
-
-/// What the lead answered for one part, and what asking cost.
-struct LeadAnswer {
-    decision: Result<decisions::LeadDecision>,
-    input: u64,
-    output: u64,
-}
-
-fn ask_lead(
-    state: &State,
-    existing: &[lead::ExistingEntry],
-    llm: &dyn Llm,
-    config: &Config,
-    source: &str,
-    chunk: &[CandidateInfo],
-) -> LeadAnswer {
-    let original = lead::prompt(chunk, existing, &lead::product_names(state, source));
-    let mut request = LlmRequest {
-        task: Task::Lead,
-        key: source.to_string(),
-        model: config.models.lead.clone(),
-        effort: Effort::High,
-        system: lead::SYSTEM.into(),
-        prompt: original.clone(),
-        schema: lead::schema(),
-        max_tokens: 32_000,
-    };
-    let (mut input, mut output) = (0, 0);
-    let mut last = Vec::new();
-
-    for attempt in 0..2 {
-        let response = match llm.call(&request) {
-            Ok(response) => response,
-            Err(e) => return LeadAnswer { decision: Err(e.into()), input, output },
-        };
-        input += response.usage.input;
-        output += response.usage.output;
-
-        let errors = match lead::parse(response.value) {
-            // The first answer must fit as it is, so the lead gets to redraw an entry that is too
-            // large. A second answer that is only too large is kept, with room made for it.
-            Ok(decision) => {
-                // Very small entries are sent back once: the lead folds them into a neighbour or, by
-                // answering the same again, says they stand alone.
-                let checked = match attempt {
-                    0 => decisions::validate(&decision, chunk, state).and_then(|plan| {
-                        let small = decisions::very_small(&decision, chunk);
-                        if small.is_empty() { Ok(plan) } else { Err(small) }
-                    }),
-                    _ => decisions::fit(&decision, chunk, state),
-                };
-
-                match checked {
-                    Ok(_) => return LeadAnswer { decision: Ok(decision), input, output },
-                    Err(errors) => errors,
-                }
-            }
-            Err(error) => vec![error],
-        };
-
-        warn!(source, attempt, errors = ?errors, "lead decision rejected");
-        request.prompt = lead::retry_prompt(&original, &errors);
-        last = errors;
-    }
-
-    LeadAnswer { decision: Err(anyhow::anyhow!("decision rejected: {}", last.join("; "))), input, output }
-}
-
-fn apply_script(state: &mut State, candidates: &[CandidateInfo]) -> Result<()> {
-    let decision = decisions::script_decision(candidates, state);
-    let plan = decisions::fit(&decision, candidates, state)
-        .map_err(|errors| anyhow::anyhow!("script decision invalid: {}", errors.join("; ")))?;
-
-    decisions::apply(state, &plan, candidates, true);
-    Ok(())
 }
 
 /// Recomputes everything derived from code: connections, status, coverage, colours, and where each
@@ -893,59 +555,4 @@ fn finish_map(state: &mut State, config: &Config, snapshot: &Snapshot) -> Result
     state.sources.retain(|s| known.contains(s.name.as_str()));
 
     Ok(())
-}
-
-/// One scan per output folder at a time. A lock left by a crashed run is taken over.
-struct Lock {
-    path: std::path::PathBuf,
-}
-
-impl Lock {
-    fn acquire(output: &Path) -> Result<Self> {
-        std::fs::create_dir_all(output).with_context(|| format!("creating {}", output.display()))?;
-        let path = output.join(".crew-docs.lock");
-
-        for _ in 0..2 {
-            let created = std::fs::OpenOptions::new().write(true).create_new(true).open(&path);
-
-            match created {
-                Ok(mut file) => {
-                    std::io::Write::write_all(&mut file, std::process::id().to_string().as_bytes())
-                        .context("writing lock file")?;
-                    return Ok(Self { path });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let pid = std::fs::read_to_string(&path).unwrap_or_default();
-
-                    if process_alive(pid.trim()) {
-                        bail!("another crew-docs scan (pid {}) is writing to {}", pid.trim(), output.display());
-                    }
-
-                    warn!(pid = pid.trim(), "taking over a lock left by a stopped scan");
-                    let _ = std::fs::remove_file(&path);
-                }
-                Err(e) => return Err(e).context("creating lock file"),
-            }
-        }
-
-        bail!("could not take the lock in {}", output.display())
-    }
-}
-
-impl Drop for Lock {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
-    }
-}
-
-fn process_alive(pid: &str) -> bool {
-    if pid.is_empty() || !pid.chars().all(|c| c.is_ascii_digit()) {
-        return false;
-    }
-
-    std::process::Command::new("kill")
-        .args(["-0", pid])
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|s| s.success())
 }

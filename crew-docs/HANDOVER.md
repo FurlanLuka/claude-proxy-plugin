@@ -1,6 +1,6 @@
 # crew-docs: handover
 
-Written 2026-12-10 for the session that continues this work. Delete this file before the pull request.
+Written 2026-12-10, updated the same day after a second session on another machine. Delete this file before the pull request.
 
 ## What this is
 
@@ -10,39 +10,74 @@ Branch: `claude/crew-docs`. No pull request is open. The developer has not asked
 
 ## State of the code
 
-- `cargo test` passes (128 unit, 5 CLI, 22 scan tests) and `cargo clippy --all-targets` is clean, as of the commit that adds this file.
-- `cargo test` does not rebuild `target/debug/crew-docs`. Run `cargo build` before using the binary.
-- Live model calls need `ANTHROPIC_API_KEY`. The key used so far is not in the repo and must not be added to it. Ask the developer for one. The earlier key hit its spending limit once during this work.
+- `cargo test` passes (149 unit, 5 CLI, 26 scan tests) and `cargo clippy --all-targets` is clean.
+- `cargo test` rebuilds `target/debug/crew-docs` (the CLI tests need it), so do not run it while a scan is using that binary.
+- Live model calls need `ANTHROPIC_API_KEY`. It is not in the repo and must not be added to it.
 
-## Changes not yet checked against the model
+## Checked against the model on 2026-12-10
 
-Everything below is built and covered by offline tests only. The prompt evals (`crew-docs eval --runs 3`, eight cases under `evals/`) have not been run since these changes:
+All ten eval cases pass (`crew-docs eval`, last run with the final code). Everything the first handover listed as unchecked has now run live, on the evals and on real repos: the join step, smaller parts, size and forgotten groups, no docs for drafts, product names, very small features, connections, preview files.
 
-1. **Join step** (`src/agents/reconcile.rs`, `decisions::reconcile`, `scan.rs` `reconcile`). A source's boundary parts run side by side and cannot see each other. One call afterwards merges entries two parts named differently, folds tiny ones and replaces placeholder names. Its prompt has never run live and may need tuning.
-2. **Smaller boundary parts**: `lead::CHUNK_CHARS` went from 120,000 to 45,000.
-3. **Size and forgotten groups** (`decisions::fit`): a second lead answer whose only faults are an oversized entry or a few forgotten groups is kept. Overflow becomes its own entry named "(part N)", which the join step should rename.
-4. **No docs for draft entries** (`State::ready_to_write`): when the lead fails for a part, the script's draft is kept, no writer runs for it, and the next scan redraws it.
-5. **Product names** (`lead::product_names`): multi-word folder names the code uses widely are passed to the lead and the join step as the product's own names. New eval case `evals/product-name`, new check `named` in `case.json`.
-6. **Very small features** (`decisions::very_small`): a new feature far smaller than its neighbours is sent back to the lead once.
-7. **Connections** (`Entry.calls`, `State::leans_on`, `render.rs` `connections`): "Uses" and "Used by" list only entries with three or more calls or a system on the other end, with the names called. The rest go on one "Also calls into / Also called from" line. The view mirrors the rule in `app.js`.
-8. **Preview files** (`is_test_path`): Swift previews and Storybook stories are treated like tests. Side effect: they count toward a doc's "Tests" line.
-9. **Merge rule** in the lead prompt ("One doc or two") and eval case `evals/satellites` with `max_features`. This one passed live, three runs of three, before items 1 to 8 were added.
+Real runs, in order (about $33 of model calls in all, evals included):
 
-## What to do next, in order
+1. iOS only, two libraries, 21,000 lines: 12 docs, $2.17. Then again with the fixes below: 11 docs, $2.08.
+2. Three repos on one feature (backend, iOS, dashboard): 13 docs, $1.50.
+3. Four repos, 199,000 lines: 89 docs, $18.98, no failed doc, no folder-style title, every entry named in the product's words. One boundary part failed in the first pass and was redrawn by a second scan, as designed.
 
-1. Run `crew-docs eval --runs 3` and fix what fails. Expect about $2 to $3.
-2. Re-run a real multi-repo scan and compare with the last one. Ask the developer before any run that costs more than a few dollars: they want a cost estimate and a go-ahead first, and want to watch the live view.
-3. Known problems from the last four-repo run (speak-api, ai-tutor-api, speak-ios, speak-partner; 133 docs, about $17):
-   - 24 iOS docs had folder-style or "code in … that nothing scanned calls" titles, because one lead part was rejected twice. Items 1, 3 and 4 target this.
-   - The feature the code calls Phone Speak was named "Phone tutor" in 11 titles. Item 5 targets this.
-   - Routes whose handler code is outside the included folders were bundled into large "API endpoints" systems under Platform. Not fixed. Proposed: on a partial scan, list such routes as outside the map and create no entry for them.
-   - 24 docs said some code "is not shown": five entries were larger than a writer can read, mostly entries spanning repos.
-4. Deferred, discussed with the developer and not started:
-   - `state.json` is one large file (about 13 MB for 15,000 functions). Plan: group functions by file, drop derived fields, keep doc text only in the Markdown, split per source, move run-time data out.
-   - `exclude` is one list for all sources. Per-source excludes were asked about.
-   - Route links ignore the request method.
-   - Tests outside `include` give "Tests: none found".
-   - Trying a stronger model for the lead only, compared on the evals.
+## What changed in the second session
+
+Script:
+
+- A job word inside an import path or a field access (`'./schedule/schedule.controller'`, `goal.schedule.start`) is no longer read as a scheduled job.
+- A file that only registers routes, jobs or commands, or mounts such files, is wiring: never a group of its own, attached to the entry most of its handlers belong to (`entry_points::wiring_files`, `catchup::attach_deterministic`).
+- A route whose handler is not in the scanned code starts nothing (`entry_points::drop_unscanned_handlers`). This removed the "API endpoints" systems of partial scans.
+- A Swift `extension Foo` is a container named `Foo` (`UnitKind::Extension`). Before, the grammar's query named it after its first function.
+- Facts ("Uses", "Used by", "Tests") in languages without name imports count a member found by its bare name only when the calling file names the one type that owns it (`NameIndex::is_fact`). Before, every doc listed unrelated tests and connections.
+- Folder groups ("code in … that nothing scanned calls") are no longer shown as entry points. Long test and entry-point lists are cut with a count. A file's line no longer lists stored fields. Shared routes and names are one line per entry.
+- A SwiftUI `body` follows its file, like other code a framework calls.
+- Draft entries are left out of area sorting and the overview, which notes how much code is still a draft.
+- The writer reads up to 300,000 characters of code (was 150,000), so an entry at the size limit is read whole.
+
+Prompts:
+
+- Lead and join step: no two entries may read as the same thing; parts of one capability are named for the part each covers.
+- Lead retry asks for the whole decision again. A first answer that fit the map and was only sent back over a small entry is kept when the second answer is worse (`scan::ask_lead`). This was the cause of the failed part in run 3. It has no test of its own yet: the scripted model cannot give a good answer followed by a bad one.
+- Writer: never mention what it was or was not shown; cover each repo's users when an entry spans repos. Swift argument labels in a name (`usage(for:locale:)`) pass the name check.
+- Overview: short paragraphs, and only connections that are more than a stray call.
+
+Evals: a case can borrow another case's fixtures (`"fixtures"`) and decide them in small parts (`"part_chars"`). Two such cases exercise the join step.
+
+## After the review (same day)
+
+Four proxy advisors audited the whole tool (product, architecture and security, clean code, testing). Fixed from their reports:
+
+- The keep-or-retry decision for writers and for the lead is a pure function with tests (`write::judge_doc`, `boundaries::judge_lead`). A good first answer is kept when the second is worse or never arrives. A rejected key stops the run during boundaries too.
+- `scan.rs` is split: `pipeline/run.rs` (options, snapshot, saving), `pipeline/boundaries.rs` (lead and join step), `pipeline/lock.rs`, `map/evidence.rs`. The join-step types live in `map::decisions`, so `map` no longer imports `agents`.
+- The lock is held by the operating system (`File::try_lock`), not by a pid in a file.
+- A scan whose `include` or `exclude` is narrower than the map's is refused: it would have deleted the docs of everything left out.
+- Prompts, comments and tests no longer use words from a real product. Examples are invented ("Pocket Coach", a table-booking product).
+- More secret shapes are caught; names from a model are cleaned before they are printed as a title or link; a stored commit id must be a full hex id; chained file renames no longer overwrite a record.
+- A renamed entry's slug follows its name (join step only, before the first doc).
+- Job detection: a method named `schedule` is not a job, `schedule.every(…)` is. A route file with a handler type alias is still wiring. A route file's owner is counted from what it registers, which also works where plain JavaScript has no imports.
+- All plain text (descriptions, walkthroughs, area pages, overview summary) follows one product voice (`agents/voice.rs`): say what it is first, tell it as a story, keep it short. Walkthroughs are capped near 220 words and the technical section carries every exact rule. `DOC_FORMAT` is 3, so existing maps rewrite their docs on the next scan (about $10 for the 89-doc map; not done yet). A doc in an old format is written in full, not as a small update.
+
+Evals were not re-run after these changes: the run was interrupted. Run `crew-docs eval` before trusting the prompt changes.
+
+Reported and left for a decision:
+
+- The spend gate asks per step (each source, then writing), not once per run.
+- The overview prompt must name every entry, which makes "How it connects" long on a large map.
+- Truncated and refused calls are not counted in the token totals.
+- `write.rs` (about 700 lines) and `decisions.rs` (about 1,000) mix concerns and could be split like `scan.rs` was.
+- The log has no run id, and the live view words a few things differently from the Markdown docs ("repos" and "sources").
+- `crew-docs eval` is a contributor command shown in the user-facing help.
+
+## Still open
+
+- 22 of 89 docs in run 3 say "Tests: none found": the worker's tests sat outside `include`. Same deferred item as before.
+- The dashboard halves of two features stayed separate entries next to the backend ones (assessments, subscription management). One was over the size limit; the other was the lead's call.
+- A route file that serves several entries lands whole in one of them. On a partial scan that entry's writer reads routes of features that were not scanned.
+- Deferred from before and not started: the size of `state.json`, per-source `exclude`, request methods on route links, a stronger model for the lead only.
 
 ## Decisions the developer made
 

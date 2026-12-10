@@ -26,6 +26,10 @@ pub enum Failure {
     BadAnswer,
     /// A good writer answer that also names this real function, owned by some other entry.
     NamesOtherCode(String),
+    /// The normal answer. Takes a place in the queue, so a later call can be the one that fails.
+    Answer,
+    /// This exact answer.
+    Reply(Value),
 }
 
 #[derive(Default)]
@@ -84,7 +88,8 @@ impl Llm for ScriptedLlm {
                 "how_it_works": format!("It hands over to `{name}`."),
                 "functions_mentioned": [name]
             }),
-            None => answer(request),
+            Some(Failure::Reply(value)) => value,
+            Some(Failure::Answer) | None => answer(request),
         };
 
         Ok(LlmResponse { value, usage })

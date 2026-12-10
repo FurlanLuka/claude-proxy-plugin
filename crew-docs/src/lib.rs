@@ -21,6 +21,7 @@ pub mod map {
     pub mod catchup;
     pub mod coverage;
     pub mod decisions;
+    pub mod evidence;
     pub mod model;
     pub mod render;
     pub mod store;
@@ -35,10 +36,14 @@ pub mod agents {
     pub mod rename;
     pub mod reconcile;
     pub mod taxonomy;
+    pub mod voice;
     pub mod writer;
 }
 
 pub mod pipeline {
+    pub mod boundaries;
+    pub mod lock;
+    pub mod run;
     pub mod cost;
     pub mod files;
     pub mod inspect;

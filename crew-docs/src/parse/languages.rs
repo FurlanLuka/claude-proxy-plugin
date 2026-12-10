@@ -69,7 +69,10 @@ pub fn for_path(path: &str) -> Option<LanguageSpec> {
             "swift" => (
                 "swift",
                 tree_sitter_swift::LANGUAGE.into(),
-                tree_sitter_swift::TAGS_QUERY.into(),
+                // The grammar's own query has no pattern for `extension Foo { … }`, and its method
+                // pattern then tags the whole extension under its first function's name. Named first,
+                // an extension is a container called after the type it extends.
+                format!("(class_declaration name: [(user_type) (array_type) (dictionary_type) (optional_type)] @name) @definition.extension\n\n{}", tree_sitter_swift::TAGS_QUERY),
                 false,
             ),
             _ => return None,
