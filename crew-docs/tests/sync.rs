@@ -80,7 +80,8 @@ fn while_running_the_saved_state_says_which_step_and_part() {
     let seen = seen.into_inner().unwrap();
 
     let drawing = seen.iter().find(|(line, ..)| line.starts_with("drawing boundaries: api")).expect("a boundaries line");
-    let writing = seen.iter().find(|(line, ..)| line.starts_with("writing ")).expect("a writing line");
+    // One line per doc as its writer starts, after the step was saved.
+    let writing = seen.iter().find(|(line, ..)| line.starts_with("writing ") && !line.contains(" docs (")).expect("a writing line");
 
     assert_eq!((drawing.1, drawing.2.as_deref(), drawing.3), (1, Some("api"), 1), "{drawing:?}");
     assert_eq!(writing.1, 2, "{writing:?}");

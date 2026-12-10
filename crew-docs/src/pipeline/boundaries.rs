@@ -45,9 +45,9 @@ pub fn decide(
             (_, 1) => format!("drawing boundaries: {source}, part {first} of {total}"),
             (_, n) => format!("drawing boundaries: {source}, parts {first} to {} of {total}", first + n - 1),
         };
-        (options.progress)(&phase);
         set_step(state, STEP_BOUNDARIES, Some(Mapping { source: source.to_string(), part: first, parts: total }));
         set_phase(&config.output, state, &phase)?;
+        (options.progress)(&phase);
 
         let existing = lead::existing_entries(state);
         let answers: Vec<LeadAnswer> = {

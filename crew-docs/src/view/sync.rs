@@ -263,7 +263,7 @@ mod tests {
         let mut state = State::new();
 
         for name in ["api", "ios", "web"] {
-            state.sources.push(SourceState { name: name.into(), branch: "main".into(), last_commit: Some("0123456789abcdef0123".into()), lead_pending: false });
+            state.sources.push(SourceState { name: name.into(), branch: "main".into(), last_commit: Some("0123456789abcdef0123".into()), lead_pending: false, scope: None });
             state.coverage.per_source.insert(name.into(), SourceCoverage { total_lines: 100, claimed_lines: 90 });
         }
 

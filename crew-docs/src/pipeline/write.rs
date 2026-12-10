@@ -88,6 +88,8 @@ pub fn write_docs(
     );
     state.run.phase = "writing docs".into();
     set_step(state, STEP_DOCS, None);
+    // Saved now, so the sync page moves to writing before the first doc is back.
+    save(output, state)?;
 
     let mut owner = WriteOwner {
         state,
