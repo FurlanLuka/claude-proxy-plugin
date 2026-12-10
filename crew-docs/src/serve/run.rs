@@ -160,9 +160,11 @@ impl<'a> Server<'a> {
             }
         };
         let covered = covered_heads(&state);
+        let rescoped = rescoped_sources(&self.config, &state);
         let decision = next::next(&Facts {
             heads: &heads,
             covered: &covered,
+            rescoped: &rescoped,
             unwritten_work: state.has_unwritten_work(),
             last_attempt: self.last_attempt.as_ref(),
             paused_in: self.paused_in.as_deref(),
@@ -317,6 +319,24 @@ fn covered_heads(state: &State) -> Vec<Head> {
         .sources
         .iter()
         .filter_map(|s| s.last_commit.as_ref().map(|commit| Head { source: s.name.clone(), commit: commit.clone() }))
+        .collect()
+}
+
+/// Sources the map covered with another `include` or `exclude` than the config now gives them. A
+/// wider scope gets its new code mapped; a narrower one is refused by the scan, which says why.
+fn rescoped_sources(config: &Config, state: &State) -> Vec<String> {
+    config
+        .sources
+        .iter()
+        .filter(|source| {
+            state
+                .sources
+                .iter()
+                .find(|s| s.name == source.name)
+                .and_then(|s| s.scope.as_deref())
+                .is_some_and(|recorded| recorded != config.scope_of(source))
+        })
+        .map(|source| source.name.clone())
         .collect()
 }
 

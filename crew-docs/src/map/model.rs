@@ -101,6 +101,10 @@ pub struct SourceState {
     pub name: String,
     pub branch: String,
     pub last_commit: Option<String>,
+    /// [`Config::scope_of`](crate::config::Config::scope_of) at `last_commit`. `None` in maps made before
+    /// it was recorded: they count as unchanged until their next scan records it.
+    #[serde(default)]
+    pub scope: Option<String>,
     /// Boundaries so far came from the script alone (`--map-only`, or the lead failed twice); the next
     /// scan with a model reruns the lead for this source.
     #[serde(default)]
@@ -256,6 +260,7 @@ impl State {
             name: name.into(),
             branch: branch.into(),
             last_commit: None,
+            scope: None,
             lead_pending: false,
         });
 
@@ -500,7 +505,7 @@ mod tests {
     /// One written entry in one written area, with taxonomy and overview current: nothing to do.
     fn settled() -> State {
         let mut state = State::new();
-        state.sources.push(SourceState { name: "s".into(), branch: "main".into(), last_commit: None, lead_pending: false });
+        state.sources.push(SourceState { name: "s".into(), branch: "main".into(), last_commit: None, scope: None, lead_pending: false });
         state.entries.insert(
             "a".into(),
             Entry {

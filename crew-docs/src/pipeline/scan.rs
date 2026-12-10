@@ -609,9 +609,10 @@ fn finish_map(state: &mut State, config: &Config, snapshot: &Snapshot) -> Result
     state.coverage = coverage::compute(state);
     state.refresh_unit_states();
 
-    for head in &snapshot.heads {
+    for (configured, head) in config.sources.iter().zip(&snapshot.heads) {
         let source = state.source_mut(&head.source, &head.branch);
         source.last_commit = Some(head.commit.clone());
+        source.scope = Some(config.scope_of(configured));
         source.branch = head.branch.clone();
     }
 

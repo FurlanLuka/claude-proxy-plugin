@@ -144,6 +144,19 @@ pub struct Config {
     pub server: ServerConfig,
 }
 
+impl Config {
+    /// What decides which of a source's files are mapped: its `include` and the config's `exclude`. The
+    /// map records it, so the server can tell when the scope changed with no new commit.
+    pub fn scope_of(&self, source: &Source) -> String {
+        let mut include = source.include.clone();
+        let mut exclude = self.exclude.clone();
+        include.sort();
+        exclude.sort();
+
+        format!("include={};exclude={}", include.join(","), exclude.join(","))
+    }
+}
+
 pub const DEFAULT_PORT: u16 = 4777;
 const DEFAULT_CHECK_MINUTES: u64 = 5;
 /// Clones for sources given only a `url` go here, next to the config.

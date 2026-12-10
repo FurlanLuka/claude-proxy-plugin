@@ -145,6 +145,54 @@ fn a_new_commit_on_the_remote_is_caught_up_and_committed() {
 }
 
 #[test]
+fn a_wider_include_after_a_restart_backfills_with_no_new_commit() {
+    let team = Team::new(50.0);
+    let llm = fake();
+    let now = mid_month();
+    let config_path = team.server_dir().join("crew-docs.json");
+    let full = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, full.replace(r#""name": "api","#, r#""name": "api", "include": ["export.js", "lib/**"],"#)).unwrap();
+    team.server(&llm).check(now);
+    let units_before = store::load(&team.map()).unwrap().unwrap().units.len();
+    assert!(!store::load(&team.map()).unwrap().unwrap().units.keys().any(|id| id.contains("reminders.js")));
+
+    std::fs::write(&config_path, full).unwrap();
+    let mut restarted = team.server(&llm);
+    llm.clear_calls();
+    let backfill = restarted.check(now + 5 * MINUTE_MS);
+
+    assert!(matches!(backfill, Checked::Ran { written, failed: 0 } if written > 0), "{backfill:?}");
+    let state = store::load(&team.map()).unwrap().unwrap();
+    assert!(state.units.len() > units_before);
+    assert!(state.units.keys().any(|id| id.contains("reminders.js")));
+    assert_eq!(team.map_log().len(), 2);
+
+    llm.clear_calls();
+    assert_eq!(restarted.check(now + 10 * MINUTE_MS), Checked::Skipped);
+    assert!(llm.calls().is_empty());
+}
+
+#[test]
+fn a_narrower_include_after_a_restart_fails_once_and_deletes_nothing() {
+    let team = Team::new(50.0);
+    let llm = fake();
+    let now = mid_month();
+    team.server(&llm).check(now);
+    let units_before = store::load(&team.map()).unwrap().unwrap().units.len();
+
+    let config_path = team.server_dir().join("crew-docs.json");
+    let full = std::fs::read_to_string(&config_path).unwrap();
+    std::fs::write(&config_path, full.replace(r#""name": "api","#, r#""name": "api", "include": ["export.js"],"#)).unwrap();
+    let mut restarted = team.server(&llm);
+
+    assert_eq!(restarted.check(now + 5 * MINUTE_MS), Checked::RunFailed);
+    let error = restarted.status().lock().unwrap().last_error.clone().unwrap_or_default();
+    assert!(error.contains("Scanning would delete their docs"), "{error}");
+    assert_eq!(store::load(&team.map()).unwrap().unwrap().units.len(), units_before);
+    assert_eq!(restarted.check(now + 10 * MINUTE_MS), Checked::Skipped);
+}
+
+#[test]
 fn work_left_uncommitted_is_saved_without_a_run() {
     let team = Team::new(50.0);
     let llm = fake();

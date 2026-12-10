@@ -29,6 +29,8 @@ pub struct Facts<'a> {
     pub heads: &'a [Head],
     /// Each source's commit the map last covered, as the state records it.
     pub covered: &'a [Head],
+    /// Sources whose `include` or `exclude` changed since the map covered them.
+    pub rescoped: &'a [String],
     /// The map has docs, areas or an overview left to write.
     pub unwritten_work: bool,
     pub last_attempt: Option<&'a Attempt>,
@@ -51,6 +53,8 @@ pub enum Next {
 pub enum Reason {
     /// These sources' heads differ from what the map covers (or the map has never covered them).
     NewCommits(Vec<String>),
+    /// Same code, but these sources are now mapped with a different `include` or `exclude`.
+    ScopeChanged(Vec<String>),
     /// A new month after a pause: finish what the budget held back.
     BudgetRenewed,
     /// No new code, but work left over that is due another try.
@@ -78,6 +82,10 @@ pub fn next(facts: &Facts) -> Next {
 
     if !moved.is_empty() {
         return Next::Run(Reason::NewCommits(moved));
+    }
+
+    if !facts.rescoped.is_empty() {
+        return Next::Run(Reason::ScopeChanged(facts.rescoped.to_vec()));
     }
 
     if !facts.unwritten_work {
@@ -123,6 +131,7 @@ mod tests {
         next(&Facts {
             heads: case.heads,
             covered: case.covered,
+            rescoped: &[],
             unwritten_work: case.unwritten_work,
             last_attempt: case.last_attempt,
             paused_in: case.paused_in,
@@ -139,6 +148,27 @@ mod tests {
         let next = decide(Case { heads: &heads, covered: &covered, unwritten_work: false, last_attempt: None, paused_in: None });
 
         assert_eq!(next, Next::Run(Reason::NewCommits(vec!["api".into()])));
+    }
+
+    #[test]
+    fn a_changed_scope_runs_for_that_source_with_no_new_commit() {
+        let heads = [head("api", "a"), head("ios", "x")];
+        let rescoped = ["ios".to_string()];
+        let facts = Facts { heads: &heads, covered: &heads, rescoped: &rescoped, unwritten_work: false, last_attempt: None, paused_in: None, month: "2026-12", now_ms: NOW };
+
+        assert_eq!(next(&facts), Next::Run(Reason::ScopeChanged(vec!["ios".into()])));
+    }
+
+    #[test]
+    fn a_changed_scope_waits_out_a_failure_and_a_budget_pause() {
+        let heads = [head("api", "a")];
+        let rescoped = ["api".to_string()];
+        let failed = attempt(&heads, true, false, 5 * 60 * 1000);
+        let after_failure = Facts { heads: &heads, covered: &heads, rescoped: &rescoped, unwritten_work: false, last_attempt: Some(&failed), paused_in: None, month: "2026-12", now_ms: NOW };
+        let paused = Facts { last_attempt: None, paused_in: Some("2026-12"), ..after_failure };
+
+        assert_eq!(next(&after_failure), Next::Skip);
+        assert_eq!(next(&paused), Next::Paused);
     }
 
     #[test]
