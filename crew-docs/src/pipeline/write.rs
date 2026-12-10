@@ -467,6 +467,8 @@ fn write_entry(llm: &dyn Llm, job: WriteJob) -> WriteResult {
     }
 }
 
+const OVERVIEW_BASE_TOKENS: u32 = 8_000;
+const OVERVIEW_TOKENS_PER_ENTRY: u32 = 120;
 const TAXONOMY_BASE_TOKENS: u32 = 8_000;
 const TAXONOMY_TOKENS_PER_ENTRY: u32 = 80;
 
@@ -626,7 +628,8 @@ fn overview_request(state: &State, config: &Config) -> LlmRequest {
         system: overview::SYSTEM.into(),
         prompt: overview::prompt(state),
         schema: overview::schema(),
-        max_tokens: 8000,
+        // The overview names every entry: its length grows with the map.
+        max_tokens: OVERVIEW_BASE_TOKENS + OVERVIEW_TOKENS_PER_ENTRY * state.settled_entries().count() as u32,
     }
 }
 
