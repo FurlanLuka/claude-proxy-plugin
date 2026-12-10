@@ -240,6 +240,8 @@ fn rename(prompt: &str) -> Value {
 pub struct ScriptedChecker {
     asked: std::sync::atomic::AtomicUsize,
     refuse: bool,
+    /// Everything it was sent, as text: what would have left the machine.
+    sent: std::sync::Mutex<Vec<String>>,
 }
 
 impl ScriptedChecker {
@@ -255,8 +257,14 @@ impl ScriptedChecker {
         self.asked.load(std::sync::atomic::Ordering::Relaxed)
     }
 
-    fn count(&self) -> Result<(), crate::agents::checker::CheckError> {
+    /// The states, instructions and options of every question so far.
+    pub fn sent(&self) -> Vec<String> {
+        self.sent.lock().expect("scripted checker lock").clone()
+    }
+
+    fn count(&self, state: &Value, text: &str, options: Option<&std::collections::BTreeMap<String, String>>) -> Result<(), crate::agents::checker::CheckError> {
         self.asked.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        self.sent.lock().expect("scripted checker lock").push(format!("{state} {text} {options:?}"));
 
         match self.refuse {
             true => Err(crate::agents::checker::CheckError::Denied(401)),
@@ -266,17 +274,17 @@ impl ScriptedChecker {
 }
 
 impl crate::agents::checker::Checker for ScriptedChecker {
-    fn probability(&self, _: &Value, _: &str) -> Result<f64, crate::agents::checker::CheckError> {
-        self.count().map(|()| 0.0)
+    fn probability(&self, state: &Value, statement: &str) -> Result<f64, crate::agents::checker::CheckError> {
+        self.count(state, statement, None).map(|()| 0.0)
     }
 
     fn choose(
         &self,
         state: &Value,
-        _: &str,
+        instructions: &str,
         options: &std::collections::BTreeMap<String, String>,
     ) -> Result<crate::agents::checker::Choice, crate::agents::checker::CheckError> {
-        self.count()?;
+        self.count(state, instructions, Some(options))?;
         let file = state["file"].as_str().unwrap_or("");
         let folder = format!(":{}", file.rsplit_once('/').map(|(folder, _)| folder).unwrap_or(""));
         // An entry's folders are listed largest first: the entry that lists this one earliest owns it.

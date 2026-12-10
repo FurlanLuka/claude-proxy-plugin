@@ -58,17 +58,28 @@ impl MapCache {
     }
 
     pub fn get(&self, output: &Path) -> Result<(Arc<State>, Arc<Index>), ApiError> {
-        let mut cached = self.cached.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let state = fresh(&mut cached, output)?;
+        let state = {
+            let mut cached = self.cached.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let state = fresh(&mut cached, output)?;
 
-        if let Some(index) = &cached.index {
-            return Ok((state, index.clone()));
-        }
+            if let Some(index) = &cached.index {
+                return Ok((state, index.clone()));
+            }
 
+            state
+        };
+
+        // Built with the lock let go: the sync page and other searches are not held up meanwhile. Two
+        // searches arriving together may each build it; the result is the same.
         let started = Instant::now();
         let index = Arc::new(Index::build(&state));
         info!(docs = index.docs.len(), code = index.code.len(), ms = started.elapsed().as_millis() as u64, "search index built");
-        cached.index = Some(index.clone());
+        let mut cached = self.cached.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+        // Kept only if the map did not change while it was being built.
+        if cached.state.as_ref().is_some_and(|current| Arc::ptr_eq(current, &state)) {
+            cached.index = Some(index.clone());
+        }
 
         Ok((state, index))
     }

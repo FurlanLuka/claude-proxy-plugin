@@ -2,6 +2,7 @@
 name = "crew-docs"
 version = "0.1.0"
 edition = "2021"
+rust-version = "1.91"
 description = "Maps code repos into features and shared systems, with one doc each that stays current as code changes"
 publish = false
 

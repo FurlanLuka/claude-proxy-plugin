@@ -59,13 +59,11 @@ fn repo_of(output: &Path) -> Result<(PathBuf, String)> {
     std::fs::create_dir_all(output).with_context(|| format!("creating {}", output.display()))?;
     let output = output.canonicalize().with_context(|| format!("resolving {}", output.display()))?;
 
-    let root = match git::repo_root(&output) {
-        Ok(root) => root,
-        Err(_) => {
-            git::init(&output)?;
-            git::repo_root(&output)?
-        }
-    };
+    if git::is_outside_any_repo(&output)? {
+        git::init(&output)?;
+    }
+
+    let root = git::repo_root(&output)?;
     let relative = output.strip_prefix(&root).context("the map is outside its own repo")?;
     let path = match relative.to_string_lossy().as_ref() {
         "" => ".".to_string(),
@@ -85,6 +83,7 @@ mod tests {
 
     fn git_out(dir: &Path, args: &[&str]) -> String {
         let out = Command::new("git").arg("-C").arg(dir).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
         String::from_utf8_lossy(&out.stdout).trim().to_string()
     }
 
@@ -134,6 +133,17 @@ mod tests {
         publish(&map, "first", TIMEOUT).unwrap();
 
         assert!(!committed_files(&map).contains(&"crew-docs.log".to_string()), "{:?}", committed_files(&map));
+    }
+
+    #[test]
+    fn a_folder_git_cannot_read_is_an_error_not_a_new_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = dir.path().join("docs-map");
+        write(&map, "overview.md", "# Map\n");
+        std::fs::write(map.join(".git"), "gitdir: /no/such/place\n").unwrap();
+
+        assert!(publish(&map, "Update docs", TIMEOUT).is_err());
+        assert_eq!(std::fs::read_to_string(map.join(".git")).unwrap(), "gitdir: /no/such/place\n");
     }
 
     #[test]

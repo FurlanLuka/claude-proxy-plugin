@@ -14,6 +14,7 @@ use crew_docs::map::second_look;
 use crew_docs::map::store;
 use crew_docs::pipeline::cost::CostGate;
 use crew_docs::pipeline::inspect;
+use crew_docs::pipeline::lock::Lock;
 use crew_docs::pipeline::run::ScanOptions;
 use crew_docs::pipeline::scan;
 use crew_docs::serve::run::{self as serve, Server};
@@ -112,8 +113,9 @@ enum Command {
 fn decision_model() -> Option<Jev> {
     let checker = Jev::from_env();
 
-    if checker.is_none() {
-        eprintln!("{KEY_VARIABLE} is not set: the second look at new boundaries goes by folders alone.");
+    match checker {
+        Some(_) => eprintln!("second look: {KEY_VARIABLE} is set, so file paths and names (never code) of new boundaries go to TypeSafe's decision model."),
+        None => eprintln!("second look: goes by folders alone. Set {KEY_VARIABLE} to also ask TypeSafe's decision model (it is sent paths and names, never code)."),
     }
 
     checker
@@ -179,11 +181,12 @@ fn run(cli: Cli) -> Result<bool> {
             )?;
 
             eprintln!(
-                "done: {} entries, {} written, {} failed, {:.1}% covered, {} calls ({} in / {} out tokens). Map in {}",
+                "done: {} entries, {} written, {} failed, {:.1}% covered, ${:.2} spent in {} calls ({} in / {} out tokens). Map in {}",
                 summary.entries,
                 summary.written,
                 summary.failed,
                 summary.coverage_percent,
+                summary.dollars,
                 summary.calls,
                 summary.input_tokens,
                 summary.output_tokens,
@@ -255,6 +258,8 @@ fn run(cli: Cli) -> Result<bool> {
         }
         Command::SecondLook { config, apply } => {
             let config = config::load(&cwd, config.as_deref())?;
+            // Held from before the map is read until it is saved, so a scan cannot write in between.
+            let _lock = if apply { Some(Lock::acquire(&config.output)?) } else { None };
             let Some(mut state) = store::load(&config.output)? else {
                 bail!("no map in {}: run crew-docs scan first", config.output.display());
             };

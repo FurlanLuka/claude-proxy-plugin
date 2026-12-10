@@ -29,6 +29,31 @@ fn git(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8_lossy(&output.stdout).into_owned())
 }
 
+/// Whether `dir` is inside no git repo at all. Any other reason git cannot answer (a folder owned by
+/// someone else, a broken repo) is an error: it must not be taken for "no repo here".
+pub fn is_outside_any_repo(dir: &Path) -> Result<bool> {
+    let output = Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["rev-parse", "--show-toplevel"])
+        .env("LC_ALL", "C")
+        .output()
+        .context("running git rev-parse --show-toplevel")?;
+
+    if output.status.success() {
+        return Ok(false);
+    }
+
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    // Git's wording for "no repo here or above"; a broken or unreadable repo words it differently.
+    if stderr.contains("not a git repository (or any") {
+        return Ok(true);
+    }
+
+    bail!("git cannot tell which repo {} is in: {}", dir.display(), stderr.trim())
+}
+
 pub fn repo_root(dir: &Path) -> Result<PathBuf> {
     let out = git(dir, &["rev-parse", "--show-toplevel"])?;
     let root = PathBuf::from(out.trim());
@@ -280,13 +305,30 @@ fn git_remote(dir: &Path, args: &[&str], timeout: Duration) -> Result<String> {
     Ok(out)
 }
 
+/// How long a first clone may take: far longer than a fetch, since it brings a repo's whole history.
+pub const CLONE_TIMEOUT: Duration = Duration::from_secs(60 * 60);
+
 /// Clones `url` into `path` without checking files out: the scan reads commits, never the work tree.
+/// The clone is made beside `path` and moved into place when it is whole, so one that fails or is
+/// stopped half way leaves nothing a later start would take for a finished clone.
 pub fn clone(url: &str, path: &Path, timeout: Duration) -> Result<()> {
     let parent = path.parent().context("clone path has no parent folder")?;
+    let name = path.file_name().context("clone path has no folder name")?.to_string_lossy();
     std::fs::create_dir_all(parent).with_context(|| format!("creating {}", parent.display()))?;
-    let target = path.to_string_lossy();
+    let partial = parent.join(format!(".{name}.cloning"));
 
-    git_remote(parent, &["clone", "--quiet", "--no-checkout", "--", url, &target], timeout)?;
+    if partial.exists() {
+        std::fs::remove_dir_all(&partial).with_context(|| format!("removing the unfinished clone {}", partial.display()))?;
+    }
+
+    let target = partial.to_string_lossy();
+
+    if let Err(error) = git_remote(parent, &["clone", "--quiet", "--no-checkout", "--", url, &target], timeout) {
+        let _ = std::fs::remove_dir_all(&partial);
+        return Err(error);
+    }
+
+    std::fs::rename(&partial, path).with_context(|| format!("moving the clone to {}", path.display()))?;
     info!(path = %path.display(), "cloned");
 
     Ok(())
@@ -418,6 +460,44 @@ pub mod test_support {
 mod tests {
     use super::test_support::*;
     use super::*;
+
+    #[test]
+    fn a_clone_that_fails_leaves_nothing_behind_and_a_later_one_succeeds() {
+        let dir = tempfile::tempdir().unwrap();
+        let origin = dir.path().join("origin");
+        init_repo(&origin, "main", &[("a.txt", "hi\n")]);
+        let target = dir.path().join("repos/api");
+        // What a clone stopped half way would have left.
+        std::fs::create_dir_all(dir.path().join("repos/.api.cloning/objects")).unwrap();
+
+        assert!(clone(&dir.path().join("missing").to_string_lossy(), &target, NETWORK_TIMEOUT).is_err());
+        assert!(!target.exists());
+        assert!(!dir.path().join("repos/.api.cloning").exists());
+
+        clone(&origin.to_string_lossy(), &target, NETWORK_TIMEOUT).unwrap();
+
+        assert!(resolve_commit(&target, "main").is_ok());
+        assert!(!dir.path().join("repos/.api.cloning").exists());
+    }
+
+    #[test]
+    fn only_a_folder_in_no_repo_counts_as_outside_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let plain = dir.path().join("plain");
+        let broken = dir.path().join("broken");
+        std::fs::create_dir_all(&plain).unwrap();
+        std::fs::create_dir_all(&broken).unwrap();
+        std::fs::write(broken.join(".git"), "gitdir: /no/such/place\n").unwrap();
+        init_repo(&dir.path().join("repo"), "main", &[("a.txt", "hi\n")]);
+
+        // A temp folder can sit inside a repo on a developer's machine; then nothing here is outside one.
+        if is_outside_any_repo(dir.path()).unwrap() {
+            assert!(is_outside_any_repo(&plain).unwrap());
+        }
+
+        assert!(!is_outside_any_repo(&dir.path().join("repo")).unwrap());
+        assert!(is_outside_any_repo(&broken).is_err(), "a repo git cannot read is not \"no repo\"");
+    }
 
     #[test]
     fn lists_reads_and_tracks_renames() {

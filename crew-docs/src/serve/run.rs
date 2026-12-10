@@ -31,7 +31,7 @@ pub fn prepare(cwd: &Path, explicit: Option<&Path>) -> Result<Config> {
         }
 
         eprintln!("cloning {} into {}", target.name, target.path.display());
-        git::clone(&target.url, &target.path, git::NETWORK_TIMEOUT)
+        git::clone(&target.url, &target.path, git::CLONE_TIMEOUT)
             .with_context(|| format!("cloning source {}", target.name))?;
     }
 

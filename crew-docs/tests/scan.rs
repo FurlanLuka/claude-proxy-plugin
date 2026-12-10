@@ -632,6 +632,11 @@ fn the_decision_model_is_asked_once_about_new_entries_and_never_again() {
 
     common::scan_checked(&config, &llm, &checker);
 
+    // Names and paths go to the decision model; what the code says never does.
+    let sent = checker.sent().join("\n");
+    assert!(sent.contains("billing/receipt.js") && sent.contains("formatReceipt"), "{sent}");
+    assert!(!sent.contains("'receipt'") && !sent.contains("line()") && !sent.contains("reserve()"), "{sent}");
+
     assert_eq!(checker.asked(), asked, "entries from an earlier scan are not asked about again, written or not");
     assert_eq!(fixture.owner("billing/receipt.js#formatReceipt"), owner);
     assert_eq!(fixture.state().entries[&owner].doc, DocStatus::Written);
@@ -802,6 +807,58 @@ fn with_nothing_left_in_the_budget_renamed_code_is_not_asked_about() {
 
     assert!(error.downcast_ref::<SpendRefused>().is_some(), "{error:#}");
     assert!(llm.calls().is_empty(), "{:?}", tasks(&llm.calls()));
+
+    // The refused run forgot nothing: with money again, the rename is matched and the entry keeps its code.
+    let owner = fixture.owner("reminders.js#findDue");
+    scan(&config, Some(&llm));
+
+    assert!(tasks(&llm.calls()).contains(&Task::Rename), "{:?}", tasks(&llm.calls()));
+    assert_eq!(fixture.owner("reminders.js#findDueTasks"), owner);
+}
+
+#[test]
+fn a_rejected_key_stops_at_the_rename_question_and_the_next_scan_asks_it_again() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 1);
+    scan(&config, Some(&llm));
+    let owner = fixture.owner("reminders.js#findDue");
+    llm.fail(Task::Rename, &owner, vec![Failure::Error(LlmError::Auth("bad key".into()))]);
+    llm.clear_calls();
+    fixture.commit(
+        "api",
+        &[("reminders.js", "function remindTask() {\n  const due = findDueTasks()\n  sendEmail(due)\n  log()\n}\n\nfunction findDueTasks() {\n  return db() || []\n}\n")],
+    );
+    let quiet = |_: &str| {};
+    let options = crew_docs::pipeline::run::ScanOptions { llm: Some(&llm), progress: &quiet, gate: None, part_chars: None, checker: None };
+
+    let error = crew_docs::pipeline::scan::run(&config, &options).unwrap_err();
+
+    assert!(matches!(error.downcast_ref::<LlmError>(), Some(LlmError::Auth(_))), "{error:#}");
+    assert_eq!(tasks(&llm.calls()), vec![Task::Rename], "nothing is asked after the key is refused");
+
+    scan(&config, Some(&llm));
+
+    assert_eq!(fixture.owner("reminders.js#findDueTasks"), owner);
+}
+
+#[test]
+fn a_scan_does_not_start_while_another_holds_the_map() {
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 1);
+    let llm = fake();
+    let quiet = |_: &str| {};
+    let options = crew_docs::pipeline::run::ScanOptions { llm: Some(&llm), progress: &quiet, gate: None, part_chars: None, checker: None };
+    let held = crew_docs::pipeline::lock::Lock::acquire(&fixture.output()).unwrap();
+
+    let error = crew_docs::pipeline::scan::run(&config, &options).unwrap_err();
+
+    assert!(error.to_string().contains("another crew-docs scan"), "{error:#}");
+    assert!(llm.calls().is_empty());
+    assert!(!crew_docs::map::store::state_path(&fixture.output()).exists());
+
+    drop(held);
+    crew_docs::pipeline::scan::run(&config, &options).unwrap();
 }
 
 fn keys(llm: &ScriptedLlm, task: Task) -> Vec<String> {

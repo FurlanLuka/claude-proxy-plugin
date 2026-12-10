@@ -26,7 +26,7 @@ pub struct Sync {
     pub unclaimed: Unclaimed,
     pub coverage: Coverage,
     pub spend: Spend,
-    /// False for a map last synced before spend and times were kept: the page says "not recorded".
+    /// False when the last run recorded no spend or times: the page says "not recorded".
     pub recorded: bool,
 }
 

@@ -49,7 +49,7 @@
       const why = run.message ? run.message.charAt(0).toUpperCase() + run.message.slice(1).replace(/\.?$/, ".") : "It ended with an error.";
       return ["The sync stopped", `${why} Docs that were not written stay queued, and the next sync picks up where this one stopped.`];
     }
-    if (sync.status === "stopped") return ["The sync stopped without finishing", "Nothing has been saved for over ten minutes, so the process that ran it has ended. The next sync picks up where this one stopped."];
+    if (sync.status === "stopped") return ["The sync stopped without finishing", "The process that ran it ended before it was done. The next sync picks up where this one stopped."];
     if (sync.status === "up_to_date") {
       return failed
         ? [`${plural(failed, "doc", "docs")} need attention`, `${plural(written, "doc", "docs")} written, ${failed} failed. The next sync tries the failed ones again.`]

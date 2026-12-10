@@ -4,7 +4,7 @@ use anyhow::{bail, Result};
 use tracing::{info, warn};
 
 use crate::agents::lead;
-use crate::agents::llm::{Effort, Llm, LlmRequest, Task};
+use crate::agents::llm::{Effort, Llm, LlmError, LlmRequest, Task};
 use crate::agents::rename;
 use crate::config::Config;
 use crate::git;
@@ -71,7 +71,12 @@ pub fn run(config: &Config, options: &ScanOptions) -> Result<ScanSummary> {
             state.run.failed = true;
             state.run.paused = error.downcast_ref::<cost::SpendRefused>().is_some();
             state.run.message = format!("{error:#}");
-            save(output, &mut state)?;
+
+            // The run's own error is the one to report: serve tells a budget pause from a failure by it.
+            if let Err(save_error) = save(output, &mut state) {
+                warn!(error = %format!("{save_error:#}"), "the failed run's state could not be saved");
+            }
+
             return Err(error);
         }
     };
@@ -109,12 +114,21 @@ fn token_totals(state: &State) -> TokenDay {
 fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Result<write::Outcome> {
     let output = config.output.as_path();
     let snapshot = read_sources(config, state, options.progress)?;
+    let before_sync = state.clone();
     let report = catchup::sync_units(state, &snapshot.corpus);
     info!(new_units = report.new_units.len(), gone_units = report.gone.len(), "units synced");
 
     if let Some(llm) = options.llm {
-        check_rename_cost(state, config, options, &report)?;
-        match_renames(state, llm, config, &snapshot, &report);
+        let asked = check_rename_cost(state, config, options, &report).and_then(|()| match_renames(state, llm, config, &snapshot, &report));
+
+        // Renamed code can only be matched while the old units are still known. A run that stops here
+        // (no budget, a rejected key) puts them back, so the next run asks the same questions.
+        if let Err(error) = asked {
+            let run = std::mem::take(&mut state.run);
+            *state = before_sync;
+            state.run = run;
+            return Err(error);
+        }
     }
 
     set_step(state, STEP_BOUNDARIES, None);
@@ -250,7 +264,7 @@ fn check_write_cost(state: &State, config: &Config, options: &ScanOptions) -> Re
         n => format!("writing {n} docs"),
     };
 
-    gate.check(&what, dollars, state)
+    gate.check(&what, cost::Step::Remaining, dollars, state)
 }
 
 /// How many areas a map of `entries` entries is priced for while a sorting may still add some.
@@ -466,11 +480,11 @@ fn check_rename_cost(state: &State, config: &Config, options: &ScanOptions, repo
         return Ok(());
     }
 
-    gate.check(&format!("checking {cases} entries for renamed code"), cost::rename_cost(&config.models, cases), state)
+    gate.check(&format!("checking {cases} entries for renamed code"), cost::Step::New, cost::rename_cost(&config.models, cases), state)
 }
 
 /// Asks the small model whether code that vanished from an entry reappeared under a new name.
-fn match_renames(state: &mut State, llm: &dyn Llm, config: &Config, snapshot: &Snapshot, report: &catchup::SyncReport) {
+fn match_renames(state: &mut State, llm: &dyn Llm, config: &Config, snapshot: &Snapshot, report: &catchup::SyncReport) -> Result<()> {
     for case in catchup::rename_cases(state, report) {
         let request = LlmRequest {
             task: Task::Rename,
@@ -495,9 +509,13 @@ fn match_renames(state: &mut State, llm: &dyn Llm, config: &Config, snapshot: &S
                     Err(e) => warn!(entry = %case.entry, error = %e, "rename answer rejected"),
                 }
             }
+            // A key that does not work fails every question: the run stops, as it does at the lead.
+            Err(e @ LlmError::Auth(_)) => return Err(e.into()),
             Err(e) => warn!(entry = %case.entry, error = %e, "rename matching failed; treating as removed and new"),
         }
     }
+
+    Ok(())
 }
 
 /// Attaches what the graph proves, then groups what is left per source, in config order, and has the
@@ -636,6 +654,7 @@ fn check_lead_cost(
 
     gate.check(
         &format!("{source}: placing {} groups, writing up to {} docs{rewriting}", open.len(), docs.len()),
+        cost::Step::New,
         dollars,
         state,
     )

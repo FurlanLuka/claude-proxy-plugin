@@ -52,7 +52,8 @@ pub fn is_held(output: &Path) -> Option<bool> {
         Err(_) => return None,
     };
 
-    match file.try_lock() {
+    // A shared lock: refused while a scan holds the folder, never by another probe.
+    match file.try_lock_shared() {
         Ok(()) => Some(false),
         Err(TryLockError::WouldBlock) => Some(true),
         Err(TryLockError::Error(_)) => None,
@@ -72,7 +73,9 @@ mod tests {
 
         drop(first);
 
-        assert_eq!(is_held(dir.path()), Some(false));
+        // A `git` child another test starts at this moment can hold a copy of the lock for an instant.
+        let free = (0..TRIES).any(|_| is_held(dir.path()) == Some(false) || { std::thread::sleep(PAUSE); false });
+        assert!(free);
         let again = Lock::acquire(dir.path()).unwrap();
         assert_eq!(is_held(dir.path()), Some(true));
         drop(again);

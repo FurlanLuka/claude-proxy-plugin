@@ -48,12 +48,19 @@ const RETRY_FACTOR: f64 = 1.1;
 /// A later estimate this far over what was approved still counts as approved.
 const APPROVAL_SLACK: f64 = 1.25;
 
-/// Dollars per million tokens, input then output. Unknown models are priced like the dearest one.
-pub fn price(model: &str) -> (f64, f64) {
+/// Prompts past this many tokens put a small-model call on its long-prompt price.
+const LONG_PROMPT_TOKENS: f64 = 100_000.0;
+
+/// List prices in dollars per million tokens, input then output, for a call with `input_tokens` of
+/// prompt. Unknown models are priced like the dearest one.
+pub fn price(model: &str, input_tokens: f64) -> (f64, f64) {
     let model = model.to_ascii_lowercase();
 
     if model.contains("haiku") {
-        (0.10, 0.50)
+        match input_tokens > LONG_PROMPT_TOKENS {
+            true => (0.50, 2.50),
+            false => (0.10, 0.50),
+        }
     } else if model.contains("sonnet") {
         (2.0, 10.0)
     } else {
@@ -62,7 +69,7 @@ pub fn price(model: &str) -> (f64, f64) {
 }
 
 fn dollars(model: &str, input_tokens: f64, output_tokens: f64) -> f64 {
-    let (input, output) = price(model);
+    let (input, output) = price(model, input_tokens);
     (input_tokens * input + output_tokens * output) / 1_000_000.0
 }
 
@@ -151,12 +158,34 @@ pub struct SpendRefused {
 }
 
 enum Mode<'a> {
-    /// A person at a terminal approves anything above `free_below`; once a total is approved, later
-    /// estimates that fit inside it pass without asking again.
-    Ask { ask: &'a (dyn Fn(&str) -> bool + Sync), free_below: f64, approved: Mutex<f64> },
+    /// A person at a terminal approves the run's total as it grows.
+    Ask { ask: &'a (dyn Fn(&str) -> bool + Sync), free_below: f64, run: Mutex<Approved> },
     /// Nobody to ask: every step must fit in what the month has left, counting what this run already
     /// spent. No slack and no free amount, so several small steps cannot add up past the limit.
+    /// `month` is the month the run started in; a run still going when the clock reaches a later
+    /// month is held to that month's spend, where its calls are then recorded.
     Budget { limit: f64, month: String },
+}
+
+/// What one run has been allowed so far in ask mode.
+#[derive(Default)]
+struct Approved {
+    /// The run total the person last said yes to.
+    agreed: f64,
+    /// Estimates of the steps let through, each for work no other step priced.
+    planned: f64,
+    /// What the map had cost when the run's first check came.
+    spent_before: Option<f64>,
+}
+
+/// How a step's estimate relates to what the run already priced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// Work no earlier step priced: its estimate adds to the run's total.
+    New,
+    /// Work an earlier step may already have priced (the docs of boundaries just approved): what the
+    /// run has spent plus this estimate is the total.
+    Remaining,
 }
 
 /// Decides before each paid step whether to spend its estimate.
@@ -166,36 +195,50 @@ pub struct CostGate<'a> {
 
 impl<'a> CostGate<'a> {
     pub fn new(free_below: f64, ask: &'a (dyn Fn(&str) -> bool + Sync)) -> Self {
-        Self { mode: Mode::Ask { ask, free_below, approved: Mutex::new(0.0) } }
+        Self { mode: Mode::Ask { ask, free_below, run: Mutex::new(Approved::default()) } }
     }
 
-    /// `limit` dollars for `month` (`YYYY-MM`, UTC), as recorded in the state's spend.
+    /// `limit` dollars a month, starting in `month` (`YYYY-MM`, UTC), against the spend recorded in
+    /// the state.
     pub fn budget(limit: f64, month: &str) -> Self {
         Self { mode: Mode::Budget { limit, month: month.into() } }
     }
 
     /// `Ok` to go ahead with spending about `estimate` on `what`; an error when the answer is no. In
     /// budget mode the error is a [`SpendRefused`].
-    pub fn check(&self, what: &str, estimate: f64, state: &State) -> Result<()> {
+    ///
+    /// In ask mode a yes covers a run total, not a step: a later step passes without a question only
+    /// while the total stays within [`APPROVAL_SLACK`] of what was agreed, so approving one source
+    /// never approves the next.
+    pub fn check(&self, what: &str, step: Step, estimate: f64, state: &State) -> Result<()> {
         match &self.mode {
-            Mode::Ask { ask, free_below, approved } => {
-                let mut approved = approved.lock().expect("cost gate lock");
+            Mode::Ask { ask, free_below, run } => {
+                let mut run = run.lock().expect("cost gate lock");
+                let spent_before = *run.spent_before.get_or_insert_with(|| total_spend(state));
+                let total = match step {
+                    Step::New => run.planned + estimate,
+                    Step::Remaining => (total_spend(state) - spent_before).max(0.0) + estimate,
+                };
 
-                if estimate < *free_below || estimate <= *approved * APPROVAL_SLACK {
-                    return Ok(());
+                if total >= *free_below && total > run.agreed * APPROVAL_SLACK {
+                    let so_far = match total - estimate {
+                        earlier if earlier >= 0.01 => format!(" (about ${total:.2} for this run in all)"),
+                        _ => String::new(),
+                    };
+                    let question = format!("{what}: about ${estimate:.2} in model calls{so_far}");
+
+                    if !ask(&question) {
+                        bail!("stopped before spending anything more ({question})");
+                    }
+
+                    run.agreed = total;
                 }
 
-                let question = format!("{what}: about ${estimate:.2} in model calls");
-
-                if ask(&question) {
-                    *approved = approved.max(estimate);
-                    Ok(())
-                } else {
-                    bail!("stopped before spending anything more ({question})")
-                }
+                run.planned = run.planned.max(total);
+                Ok(())
             }
             Mode::Budget { limit, month } => {
-                let left = (limit - state.month_spend(month)).max(0.0);
+                let left = (limit - state.month_spend(later_month(month, &today()))).max(0.0);
 
                 if estimate <= left {
                     return Ok(());
@@ -207,6 +250,18 @@ impl<'a> CostGate<'a> {
     }
 }
 
+/// The run's month, or the month of `day` once the clock has moved past it.
+fn later_month<'m>(month: &'m str, day: &'m str) -> &'m str {
+    match day.get(..7) {
+        Some(now) if now > month => now,
+        _ => month,
+    }
+}
+
+fn total_spend(state: &State) -> f64 {
+    state.tokens.values().map(|day| day.dollars).sum()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -214,10 +269,11 @@ mod tests {
 
     #[test]
     fn prices_follow_the_model_family() {
-        assert_eq!(price("claude-haiku-5-5"), (0.10, 0.50));
-        assert_eq!(price("claude-sonnet-5-5"), (2.0, 10.0));
-        assert_eq!(price("claude-opus-5-5"), (4.0, 20.0));
-        assert_eq!(price("some-new-model"), (4.0, 20.0));
+        assert_eq!(price("claude-haiku-5-5", 1_000.0), (0.10, 0.50));
+        assert_eq!(price("claude-haiku-5-5", 150_000.0), (0.50, 2.50));
+        assert_eq!(price("claude-sonnet-5-5", 150_000.0), (2.0, 10.0));
+        assert_eq!(price("claude-opus-5-5", 1_000.0), (4.0, 20.0));
+        assert_eq!(price("some-new-model", 1_000.0), (4.0, 20.0));
         assert!(call_cost("claude-opus-5-5", 1_000, 1_000) > call_cost("claude-haiku-5-5", 1_000, 1_000));
     }
 
@@ -242,25 +298,79 @@ mod tests {
         assert!((10.0..60.0).contains(&writers), "writers {writers}");
     }
 
-    #[test]
-    fn gate_asks_once_then_lets_smaller_estimates_through() {
-        let asked = AtomicUsize::new(0);
-        let yes = |_: &str| {
+    fn counting_yes(asked: &AtomicUsize) -> impl Fn(&str) -> bool + Sync + '_ {
+        move |_: &str| {
             asked.fetch_add(1, Ordering::SeqCst);
             true
-        };
+        }
+    }
+
+    #[test]
+    fn gate_asks_once_for_boundaries_and_the_docs_they_priced() {
+        let asked = AtomicUsize::new(0);
+        let yes = counting_yes(&asked);
+        let gate = CostGate::new(1.0, &yes);
+        let mut state = State::new();
+
+        gate.check("cheap", Step::New, 0.5, &state).unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 0);
+
+        gate.check("backfill", Step::New, 20.0, &state).unwrap();
+        state.add_calls("2026-12-10", 0, 0, 2.0, 1);
+        gate.check("writing docs", Step::Remaining, 22.0, &state).unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 1);
+
+        gate.check("writing docs", Step::Remaining, 40.0, &state).unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    }
+
+    #[test]
+    fn a_yes_to_one_source_does_not_approve_the_next() {
+        let asked = AtomicUsize::new(0);
+        let yes = counting_yes(&asked);
         let gate = CostGate::new(1.0, &yes);
         let state = State::new();
 
-        gate.check("cheap", 0.5, &state).unwrap();
+        for source in ["one", "two", "three", "four"] {
+            gate.check(source, Step::New, 5.0, &state).unwrap();
+        }
+
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+
+        // The docs of all four were priced with their boundaries.
+        gate.check("writing docs", Step::Remaining, 18.0, &state).unwrap();
+        assert_eq!(asked.load(Ordering::SeqCst), 4);
+    }
+
+    #[test]
+    fn small_steps_are_free_only_while_the_run_stays_small() {
+        let asked = AtomicUsize::new(0);
+        let yes = counting_yes(&asked);
+        let gate = CostGate::new(1.0, &yes);
+        let state = State::new();
+
+        gate.check("one", Step::New, 0.6, &state).unwrap();
         assert_eq!(asked.load(Ordering::SeqCst), 0);
 
-        gate.check("backfill", 20.0, &state).unwrap();
-        gate.check("writing docs", 22.0, &state).unwrap();
+        gate.check("two", Step::New, 0.6, &state).unwrap();
         assert_eq!(asked.load(Ordering::SeqCst), 1);
+    }
 
-        gate.check("writing docs", 40.0, &state).unwrap();
-        assert_eq!(asked.load(Ordering::SeqCst), 2);
+    #[test]
+    fn the_question_names_the_run_total_once_there_is_one() {
+        let questions = Mutex::new(Vec::new());
+        let yes = |question: &str| {
+            questions.lock().unwrap().push(question.to_string());
+            true
+        };
+        let gate = CostGate::new(1.0, &yes);
+
+        gate.check("one", Step::New, 5.0, &State::new()).unwrap();
+        gate.check("two", Step::New, 5.0, &State::new()).unwrap();
+        let questions = questions.lock().unwrap();
+
+        assert_eq!(questions[0], "one: about $5.00 in model calls");
+        assert_eq!(questions[1], "two: about $5.00 in model calls (about $10.00 for this run in all)");
     }
 
     #[test]
@@ -268,7 +378,7 @@ mod tests {
         let no = |_: &str| false;
         let gate = CostGate::new(1.0, &no);
 
-        let error = gate.check("backend", 31.4, &State::new()).unwrap_err().to_string();
+        let error = gate.check("backend", Step::New, 31.4, &State::new()).unwrap_err().to_string();
 
         assert!(error.contains("$31.40"), "{error}");
     }
@@ -284,8 +394,16 @@ mod tests {
         let gate = CostGate::budget(10.0, "2026-12");
         let state = spent("2026-12-03", 6.0);
 
-        gate.check("writing docs", 4.0, &state).unwrap();
-        assert!(gate.check("writing docs", 4.01, &state).is_err());
+        gate.check("writing docs", Step::New, 4.0, &state).unwrap();
+        assert!(gate.check("writing docs", Step::New, 4.01, &state).is_err());
+    }
+
+    #[test]
+    fn a_run_that_crosses_into_a_new_month_is_held_to_the_new_month() {
+        assert_eq!(later_month("2026-11", "2026-12-01"), "2026-12");
+        assert_eq!(later_month("2026-12", "2027-01-01"), "2027-01");
+        assert_eq!(later_month("2026-12", "2026-12-31"), "2026-12");
+        assert_eq!(later_month("2027-01", "2026-12-31"), "2027-01", "a month given ahead of the clock stands");
     }
 
     #[test]
@@ -293,13 +411,13 @@ mod tests {
         let gate = CostGate::budget(10.0, "2027-01");
         let state = spent("2026-12-31", 50.0);
 
-        gate.check("writing docs", 9.0, &state).unwrap();
+        gate.check("writing docs", Step::New, 9.0, &state).unwrap();
     }
 
     #[test]
     fn budget_refusal_says_what_is_needed_and_what_is_left() {
         let gate = CostGate::budget(20.0, "2026-12");
-        let error = gate.check("backend", 45.0, &spent("2026-12-01", 5.0)).unwrap_err();
+        let error = gate.check("backend", Step::New, 45.0, &spent("2026-12-01", 5.0)).unwrap_err();
         let refused = error.downcast_ref::<SpendRefused>().expect("a budget refusal");
 
         assert_eq!(refused.estimate, 45.0);
@@ -312,11 +430,11 @@ mod tests {
         let gate = CostGate::budget(1.0, "2026-12");
         let mut state = State::new();
 
-        gate.check("source one", 0.9, &state).unwrap();
+        gate.check("source one", Step::New, 0.9, &state).unwrap();
         state.add_calls("2026-12-10", 0, 0, 0.9, 1);
 
-        assert!(gate.check("source two", 0.9, &state).is_err());
-        assert!(gate.check("tiny", 0.2, &state).is_err());
+        assert!(gate.check("source two", Step::New, 0.9, &state).is_err());
+        assert!(gate.check("tiny", Step::New, 0.2, &state).is_err());
     }
 
     #[test]
@@ -326,7 +444,7 @@ mod tests {
         let mut approved = 0;
 
         for _ in 0..4 {
-            if gate.check("a source", 10.0, &state).is_ok() {
+            if gate.check("a source", Step::New, 10.0, &state).is_ok() {
                 approved += 1;
                 state.add_calls("2026-12-10", 0, 0, 10.0, 1);
             }

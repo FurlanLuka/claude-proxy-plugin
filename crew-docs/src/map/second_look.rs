@@ -122,6 +122,21 @@ fn card(state: &State, entry: &Entry) -> Value {
     })
 }
 
+/// How many leading folders of `path` the entry's closest listed folder shares with it.
+fn nearness(card: &Value, source: &str, path: &str) -> usize {
+    let file_folder = folder_of(path);
+
+    card["folders"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|listed| listed.split_once(':').filter(|(repo, _)| *repo == source).map(|(_, folder)| folder))
+        .map(|folder| folder.split('/').zip(file_folder.split('/')).take_while(|(a, b)| a == b && !a.is_empty()).count())
+        .max()
+        .unwrap_or(0)
+}
+
 fn describe(card: &Value) -> String {
     let folders: Vec<&str> = card["folders"].as_array().into_iter().flatten().filter_map(Value::as_str).collect();
 
@@ -225,13 +240,17 @@ fn file_questions(state: &State, scope: Option<&BTreeSet<String>>) -> Vec<FileQu
         .into_iter()
         .filter(|((from, _, _), part)| asked(from) && part.lines >= MIN_FILE_LINES)
         .filter_map(|((from, source, path), Held { lines, units, mut names })| {
-            // The entries this file could belong to: those with code in the same repo.
-            let options: BTreeMap<String, String> = settled
-                .iter()
-                .filter(|e| e.sources.iter().any(|s| s == source))
-                .take(MAX_OPTIONS)
-                .map(|e| (e.slug.clone(), describe(&cards[e.slug.as_str()])))
-                .collect();
+            // The entries this file could belong to: those with code in the same repo. When there are
+            // more than one question can offer, the entry holding the file and those whose code sits
+            // nearest to it are the ones offered.
+            let mut in_repo: Vec<&Entry> = settled.iter().copied().filter(|e| e.sources.iter().any(|s| s == source)).collect();
+
+            if in_repo.len() > MAX_OPTIONS {
+                in_repo.sort_by_cached_key(|e| (e.slug != from, std::cmp::Reverse(nearness(&cards[e.slug.as_str()], source, path)), e.slug.as_str()));
+                in_repo.truncate(MAX_OPTIONS);
+            }
+
+            let options: BTreeMap<String, String> = in_repo.iter().map(|e| (e.slug.clone(), describe(&cards[e.slug.as_str()]))).collect();
             names.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(b.1)));
 
             (options.len() > 1 && options.contains_key(from)).then(|| FileQuestion {
@@ -592,6 +611,25 @@ mod tests {
             ],
         );
         state
+    }
+
+    #[test]
+    fn a_repo_with_more_entries_than_one_question_holds_offers_the_nearest() {
+        let mut state = state();
+
+        // Enough entries that sort before "billing" and "orders" to push both out of an alphabetical cut.
+        for n in 0..MAX_OPTIONS + 10 {
+            let slug = format!("aa-{n:03}");
+            entry(&mut state, &slug);
+            add(&mut state, vec![unit(&format!("src/other/{slug}/main.ts"), &format!("run{n}"), &slug, 50)]);
+        }
+
+        let questions = file_questions(&state, None);
+        let refund = questions.iter().find(|q| q.path == "src/billing/refund.ts").expect("the file held by a late entry is still asked about");
+
+        assert_eq!(refund.options.len(), MAX_OPTIONS);
+        assert!(refund.options.contains_key("orders"), "the entry holding the file");
+        assert!(refund.options.contains_key("billing"), "the entry whose folder the file sits in");
     }
 
     fn flag(confidence: f64, folder_agrees: bool) -> Move {

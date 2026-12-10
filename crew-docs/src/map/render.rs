@@ -8,18 +8,44 @@ use crate::util::plain_title;
 const MARK_OPEN: &str = "<!-- crew-docs:generated -->";
 const MARK_CLOSE: &str = "<!-- /crew-docs:generated -->";
 const FILES_LISTED: usize = 60;
+/// Draft groups named in the overview before the rest are only counted.
+const LISTED_DRAFTS: usize = 40;
 const SYMBOLS_PER_FILE: usize = 12;
 
 /// Model text is untrusted (code comments can carry instructions): it never gets to open or close a
 /// generated section, and raw HTML, images and non-web links are dropped, so a committed doc cannot
-/// load or link anything the code did not.
+/// load or link anything the code did not. Code spans and fenced blocks keep their angle brackets
+/// (`Map<string, Session>`, `<ReportsTable>`): Markdown shows them as text. Only comments go from them.
 pub fn clean_model_text(text: &str) -> String {
+    use std::sync::OnceLock;
+    static CODE: OnceLock<regex::Regex> = OnceLock::new();
+    static COMMENT: OnceLock<regex::Regex> = OnceLock::new();
+
+    let code = CODE.get_or_init(|| regex::Regex::new(r"(?s)```.*?```|`[^`\n]+`").expect("code regex"));
+    let comment = COMMENT.get_or_init(|| regex::Regex::new(r"(?s)<!--.*?-->").expect("comment regex"));
+    // A comment may wrap a code span to hide its markers from the split below, so comments go first.
+    let text = comment.replace_all(text, "");
+    let mut cleaned = String::with_capacity(text.len());
+    let mut end = 0;
+
+    for span in code.find_iter(&text) {
+        cleaned.push_str(&clean_prose(&text[end..span.start()]));
+        cleaned.push_str(span.as_str());
+        end = span.end();
+    }
+
+    cleaned.push_str(&clean_prose(&text[end..]));
+    cleaned.trim().to_string()
+}
+
+/// Text outside code: no HTML tags, no images, and links only to the web or inside the map.
+fn clean_prose(text: &str) -> String {
     use std::sync::OnceLock;
     static HTML: OnceLock<regex::Regex> = OnceLock::new();
     static IMAGE: OnceLock<regex::Regex> = OnceLock::new();
     static LINK: OnceLock<regex::Regex> = OnceLock::new();
 
-    let html = HTML.get_or_init(|| regex::Regex::new(r"(?s)<!--.*?-->|</?[A-Za-z][^>]*>").expect("html regex"));
+    let html = HTML.get_or_init(|| regex::Regex::new(r"</?[A-Za-z][^>]*>").expect("html regex"));
     let image = IMAGE.get_or_init(|| regex::Regex::new(r"!\[([^\]]*)\]\([^)]*\)").expect("image regex"));
     let link = LINK.get_or_init(|| regex::Regex::new(r"\[([^\]]*)\]\(\s*([^)\s]*)[^)]*\)").expect("link regex"));
 
@@ -32,7 +58,7 @@ pub fn clean_model_text(text: &str) -> String {
         if safe { caps[0].to_string() } else { caps[1].to_string() }
     });
 
-    text.trim().to_string()
+    text.into_owned()
 }
 
 /// Names are cleaned when a model gives them; a state file edited by hand or merged from a branch
@@ -64,12 +90,19 @@ pub fn render_entry(state: &State, entry: &Entry) -> String {
     let mut out = String::new();
     let kind = entry.kind();
     let status = match entry.doc {
+        // The script's guess at a boundary: no writer is asked until a scan with a model redraws it.
+        _ if entry.provisional => "draft boundary, to be redrawn by the next scan with a model".to_string(),
         DocStatus::Written => "written".to_string(),
         DocStatus::Pending => "not written yet".to_string(),
         DocStatus::Failed => format!(
             "failed: {}",
             entry.error.as_deref().unwrap_or("unknown error")
         ),
+    };
+    let unwritten = match entry.doc {
+        _ if entry.provisional => "_Not written: this is a draft boundary. The files below are the script's grouping._",
+        DocStatus::Failed => "_Writing this doc failed; the next scan tries again._",
+        _ => "_Not written yet._",
     };
     let kind_label = match kind {
         EntryKind::Feature => "Part",
@@ -101,7 +134,7 @@ pub fn render_entry(state: &State, entry: &Entry) -> String {
     let _ = writeln!(
         out,
         "{}\n",
-        entry.what_it_does.as_deref().map(clean_model_text).unwrap_or_else(|| "_Not written yet._".into())
+        entry.what_it_does.as_deref().map(clean_model_text).unwrap_or_else(|| unwritten.into())
     );
     if let Some(walkthrough) = &entry.walkthrough {
         let _ = writeln!(out, "## How it works\n\n{}\n", clean_model_text(walkthrough));
@@ -111,7 +144,7 @@ pub fn render_entry(state: &State, entry: &Entry) -> String {
     let _ = writeln!(
         out,
         "{}\n",
-        entry.how_it_works.as_deref().map(clean_model_text).unwrap_or_else(|| "_Not written yet._".into())
+        entry.how_it_works.as_deref().map(clean_model_text).unwrap_or_else(|| unwritten.into())
     );
 
     let _ = writeln!(out, "{MARK_OPEN}\n");
@@ -497,11 +530,22 @@ pub fn render_overview(state: &State) -> String {
 
     if !drafts.is_empty() {
         let lines: u32 = drafts.iter().flat_map(|e| state.units_of(&e.slug)).map(|u| u.lines).sum();
-        let _ = writeln!(
-            out,
-            "## Not mapped yet\n\n{} groups of code ({lines} lines) are still the script's draft: drawing their boundaries failed in this run, and the next scan tries again.\n",
-            drafts.len()
-        );
+        let why = match state.run.map_only {
+            true => "this scan ran without a model (`--map-only`), so no boundaries were decided and no docs written. Run `crew-docs scan` with credentials to settle them.",
+            false => "drawing their boundaries failed in this run, and the next scan tries again.",
+        };
+        let _ = writeln!(out, "## Not mapped yet\n\n{} groups of code ({lines} lines) are still the script's draft: {why}\n", drafts.len());
+
+        for entry in drafts.iter().take(LISTED_DRAFTS) {
+            let lines: u32 = state.units_of(&entry.slug).map(|u| u.lines).sum();
+            let _ = writeln!(out, "- {} ({lines} lines)", plain_title(&entry.name, MAX_TITLE));
+        }
+
+        if drafts.len() > LISTED_DRAFTS {
+            let _ = writeln!(out, "- and {} more", drafts.len() - LISTED_DRAFTS);
+        }
+
+        let _ = writeln!(out);
     }
 
     let _ = writeln!(out, "{MARK_CLOSE}");
@@ -586,6 +630,18 @@ mod tests {
     }
 
     #[test]
+    fn code_keeps_its_angle_brackets() {
+        let cleaned = clean_model_text(
+            "Returns `Promise<Invoice[]>` kept in a `Map<string, Session>`; the page renders `<ReportsTable>`.\n\n```ts\nconst a: Array<Row> = [];\n```\n\nOutside code <b>bold</b> goes. `<!-- crew-docs:generated -->`",
+        );
+
+        assert!(cleaned.contains("`Promise<Invoice[]>`") && cleaned.contains("`Map<string, Session>`") && cleaned.contains("`<ReportsTable>`"), "{cleaned}");
+        assert!(cleaned.contains("const a: Array<Row> = [];"), "{cleaned}");
+        assert!(cleaned.contains("Outside code bold goes."), "{cleaned}");
+        assert!(!cleaned.contains("crew-docs:generated"), "{cleaned}");
+    }
+
+    #[test]
     fn model_text_cannot_inject_html_images_or_odd_links() {
         let cleaned = clean_model_text(
             "Sends mail.<img src=\"https://x/?q=1\"> ![t](https://x/a.png) [ok](https://example.com) [bad](javascript:void) [rel](../systems/db.md) <!-- crew-docs:generated -->",
@@ -630,7 +686,34 @@ mod tests {
         assert!(overview.contains("0 features · 2 parts"), "{overview}");
         assert!(!overview.contains("features/ios.md"), "{overview}");
         assert!(overview.contains("## Not mapped yet\n\n1 groups of code (3 lines)"), "{overview}");
+        assert!(overview.contains("drawing their boundaries failed in this run"), "{overview}");
         assert!(!render_overview(&self::state()).contains("Not mapped yet"));
+
+        let doc = render_entry(&state, &state.entries["ios"]);
+        assert!(doc.contains("doc: draft boundary"), "{doc}");
+    }
+
+    #[test]
+    fn a_map_made_without_a_model_says_so_and_names_its_groups() {
+        let mut state = state();
+        state.run.map_only = true;
+        state.entries.get_mut("ios").unwrap().provisional = true;
+        let overview = render_overview(&state);
+
+        assert!(overview.contains("ran without a model (`--map-only`)"), "{overview}");
+        assert!(!overview.contains("failed"), "{overview}");
+        assert!(overview.contains(&format!("- {} (", state.entries["ios"].name)), "{overview}");
+    }
+
+    #[test]
+    fn a_failed_doc_says_it_failed_where_the_text_would_be() {
+        let mut state = state();
+        let entry = state.entries.get_mut("reminders").unwrap();
+        entry.doc = DocStatus::Failed;
+        entry.what_it_does = None;
+        let doc = render_entry(&state, &state.entries["reminders"]);
+
+        assert!(doc.contains("_Writing this doc failed; the next scan tries again._"), "{doc}");
     }
 
     #[test]

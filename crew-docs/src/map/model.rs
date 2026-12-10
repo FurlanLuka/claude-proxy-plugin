@@ -169,8 +169,7 @@ pub struct Entry {
     pub error: Option<String>,
     pub entry_points: Vec<String>,
     /// Each route entry point, by its label in `entry_points`, as a client calls it: with the prefixes
-    /// of every router it is mounted under (`GET /:id` → "GET /v1/tasks/:id"). Maps scanned before this
-    /// was kept have none.
+    /// of every router it is mounted under (`GET /:id` → "GET /v1/tasks/:id"). Empty until a scan fills it.
     #[serde(default)]
     pub full_routes: BTreeMap<String, Vec<String>>,
     pub uses: Vec<String>,
@@ -264,7 +263,7 @@ pub struct TokenDay {
     pub input: u64,
     pub output: u64,
     pub calls: u64,
-    /// What the day's calls cost at list price. Days recorded before spend was tracked read as 0.
+    /// What the day's calls cost at list price. A day with no figure reads as 0.
     #[serde(default)]
     pub dollars: f64,
 }
@@ -293,7 +292,7 @@ pub struct RunStatus {
     /// The run ended with an error; `message` says which.
     #[serde(default)]
     pub failed: bool,
-    /// What this run's model calls cost. Runs saved before it was kept have none.
+    /// What this run's model calls cost, when the run recorded it.
     #[serde(default)]
     pub spend: Spend,
     /// It stopped because the monthly budget would not cover the next step, not because of a fault.

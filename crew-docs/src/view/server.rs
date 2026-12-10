@@ -298,7 +298,7 @@ mod tests {
         }
 
         assert_eq!(get(port, "/state.json", &host).0, 404, "the whole state is never sent");
-        assert_eq!(get(port, "/app.js", &host).0, 404, "the old view is gone");
+        assert_eq!(get(port, "/app.js", &host).0, 404, "no asset by that name");
         assert_eq!(get(port, "/sync", "evil.example:80").0, 403);
     }
 
