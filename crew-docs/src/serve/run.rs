@@ -134,7 +134,9 @@ impl<'a> Server<'a> {
         self.checking_heads = heads.clone();
 
         // A run killed before its commit leaves its work in the folder: save it before anything else.
-        self.publish("Save docs left by an interrupted run");
+        if store::state_path(&self.config.output).exists() {
+            self.publish("Save docs left by an interrupted run");
+        }
 
         let state = match store::load(&self.config.output) {
             Ok(state) => state.unwrap_or_else(State::new),

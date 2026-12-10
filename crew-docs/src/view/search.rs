@@ -168,7 +168,7 @@ fn first_section(text: &str, headings: &[&str]) -> String {
 
 /// About `SNIPPET_CHARS` of text around the first mention of a query word below the title.
 fn snippet(text: &str, words: &[String]) -> String {
-    let body: String = text.lines().skip(1).filter(|l| !l.starts_with("<!--")).collect::<Vec<_>>().join(" ");
+    let body: String = without_generated(text).lines().skip(1).collect::<Vec<_>>().join(" ");
     let flat = body.split_whitespace().collect::<Vec<_>>().join(" ");
     let lower = flat.to_lowercase();
     // Lowercasing can change byte lengths; fall back to the start when the offsets would not line up.
@@ -189,6 +189,24 @@ fn snippet(text: &str, words: &[String]) -> String {
         0 => cut,
         _ => format!("…{cut}"),
     }
+}
+
+/// The doc without the script's header block (kind, area, sources, commit), which every doc shares and
+/// which says nothing a snippet should.
+fn without_generated(text: &str) -> String {
+    let mut kept = Vec::new();
+    let mut inside = false;
+
+    for line in text.lines() {
+        match line.trim() {
+            "<!-- crew-docs:generated -->" => inside = true,
+            "<!-- /crew-docs:generated -->" => inside = false,
+            _ if !inside => kept.push(line),
+            _ => {}
+        }
+    }
+
+    kept.join("\n")
 }
 
 fn shorten(text: &str, max: usize) -> String {
@@ -260,6 +278,16 @@ mod tests {
         assert!(hit.snippet.contains("spreadsheet export"), "{}", hit.snippet);
         assert!(hit.snippet.starts_with('…'));
         assert!(hit.snippet.chars().count() <= SNIPPET_CHARS + 2);
+    }
+
+    #[test]
+    fn the_snippet_skips_the_generated_header() {
+        let text = "# Invites\n\n<!-- crew-docs:generated -->\n\nFeature · area: Organization admin\n\n<!-- /crew-docs:generated -->\n\n## What it does\n\nAn organization invites a learner by email.\n";
+        let docs = vec![parse_doc("features/invites.md".into(), "feature", text.into())];
+
+        let hit = &search(&docs, "organization", 1)[0];
+
+        assert!(hit.snippet.starts_with("## What it does An organization invites"), "{}", hit.snippet);
     }
 
     #[test]

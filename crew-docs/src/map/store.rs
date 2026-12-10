@@ -49,6 +49,17 @@ pub fn write_atomic(path: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// Keeps the log, the lock and half-written files out of git, whoever commits the map.
+pub fn write_gitignore(output: &Path) -> Result<()> {
+    let path = output.join(".gitignore");
+
+    if !path.exists() {
+        write_atomic(&path, b"crew-docs.log\n.crew-docs.lock\n*.tmp-*\n")?;
+    }
+
+    Ok(())
+}
+
 pub fn save_state(output: &Path, state: &State) -> Result<()> {
     let bytes = serde_json::to_vec_pretty(state).context("serializing state")?;
     write_atomic(&state_path(output), &bytes)

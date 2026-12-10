@@ -9,6 +9,7 @@ use anyhow::{Context, Result};
 use tracing::{info, warn};
 
 use crate::git;
+use crate::map::store;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct Published {
@@ -24,6 +25,8 @@ pub struct Published {
 pub fn publish(output: &Path, message: &str, push_timeout: Duration) -> Result<Published> {
     let (root, path) = repo_of(output)?;
     let mut published = Published::default();
+    // The log exists from the server's start, before any scan has written the map's .gitignore.
+    store::write_gitignore(output)?;
 
     if git::has_changes(&root, &path)? {
         git::commit_path(&root, &path, message)?;
@@ -119,6 +122,18 @@ mod tests {
         assert!(files.contains(&"state.json".to_string()) && files.contains(&"features/tasks.md".to_string()), "{files:?}");
         assert!(!files.iter().any(|f| f == "crew-docs.log" || f == ".crew-docs.lock"), "{files:?}");
         assert_eq!(git_out(&map, &["log", "-1", "--format=%an %s"]), "crew-docs Update docs: api@abc1234");
+    }
+
+    #[test]
+    fn the_log_is_never_committed_even_before_a_scan_wrote_the_gitignore() {
+        let dir = tempfile::tempdir().unwrap();
+        let map = dir.path().join("map");
+        write(&map, "crew-docs.log", "server started\n");
+        write(&map, "state.json", "{}");
+
+        publish(&map, "first", TIMEOUT).unwrap();
+
+        assert!(!committed_files(&map).contains(&"crew-docs.log".to_string()), "{:?}", committed_files(&map));
     }
 
     #[test]

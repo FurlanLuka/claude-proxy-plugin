@@ -216,8 +216,9 @@ fn run(cli: Cli) -> Result<bool> {
                 bail!("no map in {}: run crew-docs scan first", config.output.display());
             }
 
+            logging::init(&config.output)?;
             let view = View::start(config.output.clone(), port)?;
-            eprintln!("view: {} (Ctrl-C to stop)", view.url());
+            eprintln!("view: {} (Ctrl-C to stop; agents: {}mcp)", view.url(), view.url());
             view.wait();
             Ok(true)
         }

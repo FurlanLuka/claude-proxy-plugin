@@ -413,7 +413,7 @@ impl State {
             .iter()
             .filter(|(day, _)| day.get(..7) == Some(month))
             .map(|(_, day)| day.dollars)
-            .sum()
+            .fold(0.0, |sum, dollars| sum + dollars)
     }
 
     /// Whether the next run with a model has something to write even when no code changed: a doc

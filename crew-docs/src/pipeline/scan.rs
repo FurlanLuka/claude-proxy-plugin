@@ -1,5 +1,4 @@
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::Path;
 
 use anyhow::{bail, Result};
 use tracing::{info, warn};
@@ -51,7 +50,7 @@ pub fn run(config: &Config, options: &ScanOptions) -> Result<ScanSummary> {
     let before = token_totals(&state);
     let map_only = options.llm.is_none();
 
-    write_gitignore(output)?;
+    store::write_gitignore(output)?;
     state.run = RunStatus { running: true, map_only, phase: "reading code".into(), ..RunStatus::default() };
     save(output, &mut state)?;
 
@@ -186,15 +185,6 @@ fn check_write_cost(state: &State, config: &Config, options: &ScanOptions) -> Re
 }
 
 
-fn write_gitignore(output: &Path) -> Result<()> {
-    let path = output.join(".gitignore");
-
-    if !path.exists() {
-        store::write_atomic(&path, b"crew-docs.log\n.crew-docs.lock\n*.tmp-*\n")?;
-    }
-
-    Ok(())
-}
 
 /// The most times attaching and claiming by file feed each other before the map is taken as settled.
 const SETTLE_ROUNDS: usize = 8;
