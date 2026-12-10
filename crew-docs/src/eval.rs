@@ -64,7 +64,8 @@ pub struct Expect {
     pub renamed: Vec<[String; 2]>,
     #[serde(default)]
     pub overview_names_all: bool,
-    /// The most feature entries a sensible map of this case has: more means it was cut too fine.
+    /// The most product features a sensible map of this case has: more means it was cut too fine.
+    /// Features that hold only systems are machinery and do not count.
     #[serde(default)]
     pub max_features: Option<usize>,
     /// The entry that owns `unit` is named with the product's own word, and not a paraphrase of it.
@@ -349,8 +350,7 @@ pub fn grade(expect: &Expect, first: &State, last: &State, overview: &str) -> Ve
 
     if let Some(most) = expect.max_features {
         checks.push(check(format!("lead: at most {most} features"), {
-            let features: Vec<&str> =
-                first.entries.values().filter(|e| e.kind() == EntryKind::Feature).map(|e| e.slug.as_str()).collect();
+            let features = product_features(first);
 
             if features.len() <= most {
                 Ok(format!("{} features", features.len()))
@@ -426,6 +426,17 @@ pub fn grade(expect: &Expect, first: &State, last: &State, overview: &str) -> Ve
     }
 
     checks
+}
+
+/// What a product person would count as the map's features: each feature with at least one
+/// feature-kind part, by name. A feature-kind entry no feature holds counts as one of its own, so a
+/// map whose grouping failed cannot pass by having none.
+fn product_features(state: &State) -> Vec<&str> {
+    let is_feature = |e: &&crate::map::model::Entry| e.kind() == EntryKind::Feature;
+    let grouped = state.features.values().filter(|f| state.feature_members(&f.id).iter().any(is_feature)).map(|f| f.name.as_str());
+    let loose = state.settled_entries().filter(is_feature).filter(|e| state.feature_of(e).is_none()).map(|e| e.slug.as_str());
+
+    grouped.chain(loose).collect()
 }
 
 /// Pass counts per check over several runs.
@@ -581,6 +592,32 @@ mod tests {
         assert!(failed.iter().any(|n| n.starts_with("lead: apart")));
         assert!(failed.iter().any(|n| n.contains("is a system")));
         assert!(failed.iter().any(|n| n.starts_with("overview")));
+    }
+
+    #[test]
+    fn max_features_counts_product_features_not_their_parts() {
+        let mut s = state(&[], &[("slots", EntryKind::Feature), ("confirm", EntryKind::Feature), ("queue", EntryKind::Feature), ("mail", EntryKind::System), ("export", EntryKind::Feature)]);
+
+        for (slug, feature) in [("slots", "Table booking"), ("confirm", "Table booking"), ("queue", "Waitlist"), ("mail", "Sending mail")] {
+            let entry = s.entries.get_mut(slug).unwrap();
+            entry.area = Some("Bookings".into());
+            entry.group = Some(feature.into());
+        }
+
+        s.sync_areas();
+        s.areas.get_mut("bookings").unwrap().grouped_from = Some("h".into());
+        s.sync_features();
+
+        // Two features with feature parts, and one feature entry that is in none; the mail feature is machinery.
+        assert_eq!(product_features(&s), vec!["Table booking", "Waitlist", "export"]);
+
+        let graded = |most| {
+            let expect = Expect { max_features: Some(most), ..Expect::default() };
+            grade(&expect, &s, &s, "").into_iter().find(|c| c.name.starts_with("lead: at most")).unwrap().passed
+        };
+
+        assert!(graded(3));
+        assert!(!graded(2));
     }
 
     #[test]

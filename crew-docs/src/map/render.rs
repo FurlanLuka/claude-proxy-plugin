@@ -1,7 +1,8 @@
 use std::collections::BTreeMap;
 use std::fmt::Write;
 
-use crate::map::model::{DocStatus, Entry, EntryKind, State, UnitRecord};
+use crate::map::model::{DocStatus, Entry, EntryKind, Feature, State, UnitRecord};
+use crate::map::store::AREAS_FOLDER;
 use crate::util::plain_title;
 
 const MARK_OPEN: &str = "<!-- crew-docs:generated -->";
@@ -81,8 +82,11 @@ pub fn render_entry(state: &State, entry: &Entry) -> String {
         .area
         .as_ref()
         .map(|name| {
-            let group = entry.group.as_deref().map(|g| format!(" › {g}")).unwrap_or_default();
-            format!(" · area: [{name}](../{}/{}.md){group}", crate::map::store::AREAS_FOLDER, crate::util::slugify(name))
+            let feature = state
+                .feature_of(entry)
+                .map(|f| format!(" · part of [{}](../{AREAS_FOLDER}/{}.md)", plain_title(&f.name, MAX_TITLE), f.id))
+                .unwrap_or_default();
+            format!(" · area: [{name}](../{AREAS_FOLDER}/{}.md){feature}", crate::util::slugify(name))
         })
         .unwrap_or_default();
     let _ = writeln!(
@@ -314,16 +318,67 @@ fn code_list(items: &[String]) -> String {
     items.iter().map(|i| format!("`{i}`")).collect::<Vec<_>>().join(", ")
 }
 
+/// One feature's page: the writer's plain explanation of the whole feature, then the script's list
+/// of the parts that document it.
+pub fn render_feature(state: &State, id: &str) -> String {
+    let mut out = String::new();
+    let Some(feature) = state.features.get(id) else { return out };
+    let members = state.feature_members(id);
+    let area = state.areas.get(&feature.area).map(|a| a.name.as_str()).unwrap_or(&feature.area);
+
+    let _ = writeln!(out, "# {}\n", plain_title(&feature.name, MAX_TITLE));
+    let _ = writeln!(out, "{MARK_OPEN}\n");
+    let _ = writeln!(out, "Feature · area: [{}](../{}.md) · {} parts\n", plain_title(area, MAX_TITLE), feature.area, members.len());
+    let _ = writeln!(out, "{MARK_CLOSE}\n");
+    let _ = writeln!(
+        out,
+        "## What it is\n\n{}\n",
+        feature.what_it_is.as_deref().map(clean_model_text).unwrap_or_else(|| "_Not written yet._".into())
+    );
+
+    if let Some(how) = &feature.how_it_works {
+        let _ = writeln!(out, "## How it works\n\n{}\n", clean_model_text(how));
+    }
+
+    if !feature.worth_knowing.is_empty() {
+        let _ = writeln!(out, "## Worth knowing\n");
+
+        for rule in &feature.worth_knowing {
+            let _ = writeln!(out, "- {}", clean_model_text(rule).replace('\n', " "));
+        }
+
+        let _ = writeln!(out);
+    }
+
+    let _ = writeln!(out, "{MARK_OPEN}\n");
+    let _ = writeln!(out, "## Parts\n");
+
+    for entry in members {
+        let _ = writeln!(out, "{}", index_line(entry, &entry_target(entry, FROM_FEATURE_PAGE)));
+    }
+
+    let _ = writeln!(out, "\n{MARK_CLOSE}");
+    out
+}
+
+/// The way back to the map's folder from each page that carries an index.
+const FROM_OVERVIEW: &str = "";
+const FROM_AREA_PAGE: &str = "../";
+const FROM_FEATURE_PAGE: &str = "../../";
+
+fn entry_target(entry: &Entry, root: &str) -> String {
+    format!("{root}{}/{}.md", entry.kind().folder(), entry.slug)
+}
+
 /// One product area's page: the writer's plain summary, then the script's list of what is in it.
 pub fn render_area(state: &State, slug: &str) -> String {
     let mut out = String::new();
     let Some(area) = state.areas.get(slug) else { return out };
-    let members = state.area_members(slug);
-    let count = |kind: EntryKind| members.iter().filter(|e| e.kind() == kind).count();
+    let features = state.area_features(slug).len();
 
     let _ = writeln!(out, "# {}\n", plain_title(&area.name, MAX_TITLE));
     let _ = writeln!(out, "{MARK_OPEN}\n");
-    let _ = writeln!(out, "Product area · {} features · {} systems\n", count(EntryKind::Feature), count(EntryKind::System));
+    let _ = writeln!(out, "Product area · {features} features · {} parts\n", state.area_members(slug).len());
     let _ = writeln!(out, "{MARK_CLOSE}\n");
     let _ = writeln!(
         out,
@@ -331,43 +386,48 @@ pub fn render_area(state: &State, slug: &str) -> String {
         area.summary.as_deref().map(clean_model_text).unwrap_or_else(|| "_Not written yet._".into())
     );
     let _ = writeln!(out, "{MARK_OPEN}\n");
+    let _ = writeln!(out, "## {}\n\n{}", if features == 0 { "Parts" } else { "Features" }, area_index(state, slug, FROM_AREA_PAGE));
+    let _ = writeln!(out, "{MARK_CLOSE}");
+    out
+}
 
-    for (kind, title) in [(EntryKind::Feature, "Features"), (EntryKind::System, "Systems")] {
-        let listed: Vec<&&Entry> = members.iter().filter(|e| e.kind() == kind).collect();
+/// An area's features, each with what it is and its parts under it, then the parts no feature holds
+/// yet. `root` leads from the page the list is on back to the map's folder.
+fn area_index(state: &State, slug: &str, root: &str) -> String {
+    let mut out = String::new();
+    let features = state.area_features(slug);
 
-        if listed.is_empty() {
-            continue;
-        }
+    for feature in &features {
+        let _ = writeln!(out, "{}", feature_line(feature, root));
 
-        let _ = writeln!(out, "## {title}\n");
-        // Ungrouped entries come last, under "Other".
-        let mut by_group: BTreeMap<(bool, Option<&str>), Vec<&Entry>> = BTreeMap::new();
-
-        for entry in listed {
-            by_group.entry((entry.group.is_none(), entry.group.as_deref())).or_default().push(entry);
-        }
-
-        let grouped = by_group.keys().any(|(_, group)| group.is_some());
-
-        for ((_, group), entries) in by_group {
-            if grouped {
-                let _ = writeln!(out, "### {}\n", group.unwrap_or("Other"));
-
-                if let Some(text) = group.and_then(|g| area.groups.get(g)) {
-                    let _ = writeln!(out, "{}\n", clean_model_text(text));
-                }
-            }
-
-            for entry in entries {
-                let _ = writeln!(out, "{}", index_line(entry, &format!("../{}/{}.md", kind.folder(), entry.slug)));
-            }
-
-            let _ = writeln!(out);
+        for entry in state.feature_members(&feature.id) {
+            let _ = writeln!(out, "  {}", index_line(entry, &entry_target(entry, root)));
         }
     }
 
-    let _ = writeln!(out, "{MARK_CLOSE}");
+    let loose: Vec<&Entry> = state.area_members(slug).into_iter().filter(|e| state.feature_of(e).is_none()).collect();
+    let indent = if features.is_empty() { "" } else { "  " };
+
+    if !loose.is_empty() && !features.is_empty() {
+        let _ = writeln!(out, "- Not in a feature yet");
+    }
+
+    for entry in loose {
+        let _ = writeln!(out, "{indent}{}", index_line(entry, &entry_target(entry, root)));
+    }
+
     out
+}
+
+fn feature_line(feature: &Feature, root: &str) -> String {
+    let target = format!("{root}{AREAS_FOLDER}/{}.md", feature.id);
+    let summary = feature.what_it_is.as_deref().map(first_sentence).unwrap_or_default();
+
+    if summary.is_empty() {
+        format!("- [{}]({target})", plain_title(&feature.name, MAX_TITLE))
+    } else {
+        format!("- [{}]({target}): {}", plain_title(&feature.name, MAX_TITLE), clean_model_text(&summary))
+    }
 }
 
 fn index_line(entry: &Entry, target: &str) -> String {
@@ -386,9 +446,9 @@ pub fn render_overview(state: &State) -> String {
     let _ = writeln!(out, "{MARK_OPEN}\n");
     let _ = writeln!(
         out,
-        "{} features · {} systems · {}% of {} lines mapped\n",
-        state.settled_entries().filter(|e| e.kind() == EntryKind::Feature).count(),
-        state.settled_entries().filter(|e| e.kind() == EntryKind::System).count(),
+        "{} features · {} parts · {}% of {} lines mapped\n",
+        state.features.len(),
+        state.settled_entries().count(),
         state.coverage.percent,
         state.coverage.total_lines
     );
@@ -416,26 +476,18 @@ pub fn render_overview(state: &State) -> String {
         let _ = writeln!(out, "## Product areas\n");
 
         for area in state.areas.values() {
-            let target = format!("{}/{}.md", crate::map::store::AREAS_FOLDER, area.slug);
-            let members = state.area_members(&area.slug);
-            let names: Vec<&str> = members.iter().map(|e| e.name.as_str()).collect();
-            let _ = writeln!(out, "- [{}]({target}): {}", plain_title(&area.name, MAX_TITLE), names.join(", "));
+            let _ = writeln!(out, "### [{}]({AREAS_FOLDER}/{}.md)\n", plain_title(&area.name, MAX_TITLE), area.slug);
+            let _ = writeln!(out, "{}", area_index(state, &area.slug, FROM_OVERVIEW));
         }
-
-        let _ = writeln!(out);
     }
 
-    for (kind, title) in [(EntryKind::Feature, "Features"), (EntryKind::System, "Systems")] {
-        let _ = writeln!(out, "## {title}\n");
-        let mut any = false;
+    let unplaced: Vec<&Entry> = state.settled_entries().filter(|e| e.area.is_none()).collect();
 
-        for entry in state.settled_entries().filter(|e| e.kind() == kind) {
-            any = true;
-            let _ = writeln!(out, "{}", index_line(entry, &format!("{}/{}.md", kind.folder(), entry.slug)));
-        }
+    if !unplaced.is_empty() {
+        let _ = writeln!(out, "## Parts not in an area yet\n");
 
-        if !any {
-            let _ = writeln!(out, "- none");
+        for entry in unplaced {
+            let _ = writeln!(out, "{}", index_line(entry, &entry_target(entry, FROM_OVERVIEW)));
         }
 
         let _ = writeln!(out);
@@ -575,7 +627,7 @@ mod tests {
         state.units.get_mut("api:remind.js#findDue~fn").unwrap().entry = Some("ios".into());
         let overview = render_overview(&state);
 
-        assert!(overview.contains("1 features · 1 systems"), "{overview}");
+        assert!(overview.contains("0 features · 2 parts"), "{overview}");
         assert!(!overview.contains("features/ios.md"), "{overview}");
         assert!(overview.contains("## Not mapped yet\n\n1 groups of code (3 lines)"), "{overview}");
         assert!(!render_overview(&self::state()).contains("Not mapped yet"));
@@ -592,11 +644,95 @@ mod tests {
     }
 
     #[test]
-    fn overview_lists_entries_by_kind() {
+    fn overview_lists_parts_no_area_holds_yet() {
         let overview = render_overview(&state());
 
-        assert!(overview.contains("2 features · 1 systems"));
+        assert!(overview.contains("0 features · 3 parts"));
+        assert!(overview.contains("## Parts not in an area yet\n\n"));
         assert!(overview.contains("- [Due-date reminders](features/reminders.md): Emails the assignee."));
         assert!(overview.contains("- [Mail](systems/mail.md)\n"));
+    }
+
+    /// The reminders entries and the mail system are the parts of "Reminders" in the area "Tasks";
+    /// a fourth entry is in the area and in no feature yet.
+    fn grouped() -> State {
+        let mut state = state();
+
+        for slug in ["reminders", "ios", "mail"] {
+            let entry = state.entries.get_mut(slug).unwrap();
+            entry.area = Some("Tasks".into());
+            entry.group = Some("Reminders".into());
+        }
+
+        state.entries.insert("export".into(), Entry { slug: "export".into(), name: "CSV export".into(), area: Some("Tasks".into()), ..Entry::default() });
+        state.sync_areas();
+        state.areas.get_mut("tasks").unwrap().grouped_from = Some("h".into());
+        state.sync_features();
+        let feature = state.features.get_mut("tasks/reminders").unwrap();
+        feature.what_it_is = Some("Reminders is how nobody forgets a task. It emails the assignee.".into());
+        feature.how_it_works = Some("### Before the due date\n\nAn email goes out.".into());
+        feature.worth_knowing = vec!["One email per task.".into(), "Part of\nevery plan. <b>".into()];
+        state
+    }
+
+    #[test]
+    fn a_part_links_to_its_feature_and_a_feature_page_lists_its_parts() {
+        let state = grouped();
+        let part = render_entry(&state, &state.entries["reminders"]);
+        let page = render_feature(&state, "tasks/reminders");
+
+        assert!(part.contains("Feature · area: [Tasks](../areas/tasks.md) · part of [Reminders](../areas/tasks/reminders.md) · sources: api"), "{part}");
+        assert!(!render_entry(&state, &state.entries["export"]).contains("part of"));
+
+        assert!(page.starts_with("# Reminders\n"), "{page}");
+        assert!(page.contains("Feature · area: [Tasks](../tasks.md) · 3 parts"), "{page}");
+        assert!(page.contains("## What it is\n\nReminders is how nobody forgets a task. It emails the assignee.\n\n## How it works\n\n### Before the due date"), "{page}");
+        assert!(page.contains("## Worth knowing\n\n- One email per task.\n- Part of every plan.\n\n"), "{page}");
+        assert!(page.contains("## Parts\n\n- [Due-date reminders](../../features/reminders.md): Emails the assignee."), "{page}");
+        assert!(page.contains("- [Mail](../../systems/mail.md)\n"), "{page}");
+        assert_eq!(page.matches(MARK_CLOSE).count(), 2);
+        assert_eq!(render_feature(&state, "tasks/ghost"), "");
+    }
+
+    #[test]
+    fn a_feature_page_not_written_yet_still_lists_its_parts() {
+        let mut state = grouped();
+        *state.features.get_mut("tasks/reminders").unwrap() = Feature { id: "tasks/reminders".into(), name: "Reminders".into(), area: "tasks".into(), ..Feature::default() };
+        let page = render_feature(&state, "tasks/reminders");
+
+        assert!(page.contains("## What it is\n\n_Not written yet._\n\n<!-- crew-docs:generated -->\n\n## Parts\n\n- ["), "{page}");
+    }
+
+    #[test]
+    fn area_page_and_overview_list_features_with_their_parts_under_them() {
+        let state = grouped();
+        let area = render_area(&state, "tasks");
+        let overview = render_overview(&state);
+
+        assert!(area.contains("Product area · 1 features · 4 parts"), "{area}");
+        assert!(
+            area.contains("## Features\n\n- [Reminders](../areas/tasks/reminders.md): Reminders is how nobody forgets a task.\n  - [Due-date reminders](../features/reminders.md): Emails the assignee."),
+            "{area}"
+        );
+        assert!(area.contains("  - [iOS reminders](../features/ios.md)\n- Not in a feature yet\n  - [CSV export](../features/export.md)\n"), "{area}");
+
+        assert!(overview.contains("1 features · 4 parts"), "{overview}");
+        assert!(
+            overview.contains("## Product areas\n\n### [Tasks](areas/tasks.md)\n\n- [Reminders](areas/tasks/reminders.md): Reminders is how nobody forgets a task.\n  - [Due-date reminders](features/reminders.md)"),
+            "{overview}"
+        );
+        assert!(overview.contains("- Not in a feature yet\n  - [CSV export](features/export.md)\n"), "{overview}");
+        assert!(!overview.contains("Parts not in an area yet"), "{overview}");
+    }
+
+    #[test]
+    fn an_area_not_grouped_yet_lists_its_parts_plainly() {
+        let mut state = grouped();
+        state.areas.get_mut("tasks").unwrap().grouped_from = None;
+        state.sync_features();
+        let area = render_area(&state, "tasks");
+
+        assert!(area.contains("Product area · 0 features · 4 parts"), "{area}");
+        assert!(area.contains("## Parts\n\n- [CSV export](../features/export.md)\n- [Due-date reminders](../features/reminders.md)"), "{area}");
     }
 }

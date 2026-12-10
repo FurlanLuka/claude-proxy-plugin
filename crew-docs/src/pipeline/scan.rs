@@ -17,7 +17,7 @@ use crate::map::assemble::{self, AssembleInput};
 use crate::map::catchup;
 use crate::map::coverage;
 use crate::map::decisions::{self, CandidateInfo, Plan};
-use crate::map::model::{RunSource, RunStatus, State, TokenDay, STEP_BOUNDARIES, STEP_READ};
+use crate::map::model::{Entry, RunSource, RunStatus, State, TokenDay, STEP_BOUNDARIES, STEP_READ};
 use crate::map::second_look;
 use crate::map::store;
 use crate::parse::units::UnitParser;
@@ -27,7 +27,7 @@ use crate::pipeline::boundaries::decide;
 use crate::pipeline::files::FileFilter;
 use crate::pipeline::lock::Lock;
 use crate::pipeline::run::{save, set_phase, set_step, Head, Progress, ScanOptions, Snapshot};
-use crate::util::now_ms;
+use crate::util::{now_ms, slugify};
 use crate::pipeline::write;
 
 #[derive(Debug, Default, Clone, PartialEq)]
@@ -119,7 +119,6 @@ fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Resul
 
     set_step(state, STEP_BOUNDARIES, None);
     set_phase(output, state, "drawing boundaries")?;
-    let settled_before: BTreeSet<String> = state.settled_entries().map(|e| e.slug.clone()).collect();
     map_sources(state, config, &snapshot, options)?;
 
     for (slug, kind) in catchup::remove_empty_entries(state) {
@@ -130,14 +129,11 @@ fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Resul
 
     finish_map(state, config, &snapshot)?;
 
-    let drawn: BTreeSet<String> = state.settled_entries().map(|e| e.slug.clone()).filter(|slug| !settled_before.contains(slug)).collect();
-
-    if take_second_look(state, config, options, &drawn)? {
+    if take_second_look(state, config, options)? {
         finish_map(state, config, &snapshot)?;
     }
 
-    for slug in state.sync_areas() {
-        store::delete_area(output, &slug)?;
+    if write::sync_pages(output, state)? {
         state.overview_stale = true;
     }
 
@@ -164,17 +160,30 @@ fn run_steps(state: &mut State, config: &Config, options: &ScanOptions) -> Resul
     Ok(outcome)
 }
 
-/// Checks the entries this run drew, before any doc is written for them: a file that reads as another
-/// entry's is moved, and two entries that read as one are merged. Entries from earlier runs are never
-/// changed, so a scan that draws nothing asks nothing. Returns whether anything moved.
-fn take_second_look(state: &mut State, config: &Config, options: &ScanOptions, drawn: &BTreeSet<String>) -> Result<bool> {
-    if drawn.len() < 2 {
-        return Ok(false);
+/// Takes the second look every new entry gets once, before any doc is written for it. What is owed
+/// a look is kept on the entries, not in this run: a run stopped after drawing boundaries leaves the
+/// look to the next one. Entries already looked at or written are never changed, so a scan that draws
+/// nothing asks nothing. Returns whether anything moved.
+fn take_second_look(state: &mut State, config: &Config, options: &ScanOptions) -> Result<bool> {
+    let scope = state.second_look_scope();
+    // One entry alone has nothing to be compared with.
+    let moved = scope.len() >= 2 && look_again(state, config, options, &scope)?;
+
+    for slug in &scope {
+        if let Some(entry) = state.entries.get_mut(slug) {
+            entry.looked = true;
+        }
     }
 
+    Ok(moved)
+}
+
+/// Checks the entries in `scope`: a file that reads as another entry's is moved, and two entries that
+/// read as one are merged. Returns whether anything moved.
+fn look_again(state: &mut State, config: &Config, options: &ScanOptions, scope: &BTreeSet<String>) -> Result<bool> {
     set_step(state, STEP_BOUNDARIES, None);
     set_phase(&config.output, state, "taking a second look at the boundaries")?;
-    let report = second_look::look(state, options.checker, Some(drawn), config.workers);
+    let report = second_look::look(state, options.checker, Some(scope), config.workers);
     info!(
         with_checker = options.checker.is_some(),
         questions = report.questions,
@@ -203,9 +212,11 @@ fn take_second_look(state: &mut State, config: &Config, options: &ScanOptions, d
 const ENTRIES_PER_AREA_GUESS: usize = 4;
 /// The sorting prompt expects 3 to 10 areas for a typical product.
 const MAX_AREAS_GUESS: usize = 10;
+/// Fewest parts a feature is assumed to hold when pricing the pages of a grouping not made yet.
+const PARTS_PER_FEATURE_GUESS: usize = 2;
 
 /// Asks before writing docs whose cost was not already approved with the boundaries, and before the
-/// writing that follows them (areas, overview), which runs even when no doc is pending.
+/// writing that follows them (features, areas, overview), which runs even when no doc is pending.
 fn check_write_cost(state: &State, config: &Config, options: &ScanOptions) -> Result<()> {
     let Some(gate) = options.gate else { return Ok(()) };
     let pending: Vec<&String> = state.entries.keys().filter(|slug| state.ready_to_write(slug)).collect();
@@ -215,22 +226,51 @@ fn check_write_cost(state: &State, config: &Config, options: &ScanOptions) -> Re
     }
 
     let lines = pending.iter().map(|slug| state.units_of(slug).map(|u| u64::from(u.lines)).sum::<u64>());
-    let tail = cost::Tail {
-        sort_entries: !pending.is_empty() || state.needs_taxonomy(),
-        entries: state.entries.len(),
-        // A doc written or a new sorting can change any area's page, and a sorting can add areas.
-        areas: match pending.is_empty() && !state.needs_taxonomy() {
-            true => state.areas_needing_write().len(),
-            false => state.areas.len().max(state.entries.len().div_ceil(ENTRIES_PER_AREA_GUESS).min(MAX_AREAS_GUESS)).max(1),
-        },
-    };
-    let dollars = cost::writer_cost(&config.models, lines) + cost::tail_cost(&config.models, &tail);
+    let dollars = cost::writer_cost(&config.models, lines) + cost::tail_cost(&config.models, &write_tail(state, &pending));
     let what = match pending.len() {
-        0 => "updating product areas and the overview".to_string(),
+        0 => "updating features, product areas and the overview".to_string(),
         n => format!("writing {n} docs"),
     };
 
     gate.check(&what, dollars, state)
+}
+
+/// How many areas a map of `entries` entries is priced for while a sorting may still add some.
+fn areas_guess(state: &State, entries: usize) -> usize {
+    state.areas.len().max(entries.div_ceil(ENTRIES_PER_AREA_GUESS).min(MAX_AREAS_GUESS)).max(1)
+}
+
+/// What the writing after the `pending` docs will take, counted before any of it runs. It leans high
+/// where the answer depends on a call not made yet: an entry with no area can land in any of them and
+/// may get a feature of its own, and a grouping decides how many feature pages its area has.
+fn write_tail(state: &State, pending: &[&String]) -> cost::Tail {
+    let pending: Vec<&Entry> = pending.iter().filter_map(|slug| state.entries.get(*slug)).collect();
+    let entries = state.entries.len();
+    let unplaced = state.settled_entries().filter(|e| e.area.is_none()).count();
+    // An entry's first prose gives its area something new to group by.
+    let first_prose = pending.iter().filter(|e| e.what_it_does.is_none()).filter_map(|e| e.area.as_deref().map(slugify));
+    let regroup: BTreeSet<String> = state.areas_needing_grouping().into_iter().chain(first_prose).collect();
+    let regrouped_pages: usize = regroup.iter().map(|slug| (state.area_members(slug).len() / PARTS_PER_FEATURE_GUESS).max(1)).sum();
+    let rewritten = pending.iter().filter_map(|e| state.feature_of(e)).map(|f| f.id.clone());
+    let pages: BTreeSet<String> = state
+        .features_needing_write()
+        .into_iter()
+        .chain(rewritten)
+        .filter(|id| state.features.get(id).is_some_and(|f| !regroup.contains(&f.area)))
+        .collect();
+    let settled = pending.is_empty() && !state.needs_taxonomy();
+
+    cost::Tail {
+        sort_entries: !settled,
+        entries,
+        group_areas: (regroup.len() + unplaced).min(areas_guess(state, entries)),
+        feature_pages: pages.len() + regrouped_pages + unplaced,
+        // A doc written or a new sorting can change any area's page, and a sorting can add areas.
+        areas: match settled {
+            true => state.areas_needing_write().into_iter().chain(regroup).collect::<BTreeSet<String>>().len(),
+            false => areas_guess(state, entries),
+        },
+    }
 }
 
 /// The most times attaching and claiming by file feed each other before the map is taken as settled.
@@ -514,7 +554,8 @@ fn map_sources(state: &mut State, config: &Config, snapshot: &Snapshot, options:
 }
 
 /// Asks before the lead runs, pricing the whole backfill of these groups: the lead calls, a doc for
-/// every feature or system group, and the overview.
+/// every feature or system group, and the sorting, feature pages, area pages and overview that follow
+/// new docs. Priced here in full, the docs are not asked about a second time once they are drawn.
 fn check_lead_cost(
     state: &State,
     config: &Config,
@@ -543,10 +584,19 @@ fn check_lead_cost(
         .filter(|(slug, _)| state.entries.contains_key(**slug))
         .map(|(slug, added)| state.units_of(slug).map(|u| u64::from(u.lines)).sum::<u64>() + added)
         .collect();
+    let entries = state.entries.len() + docs.len();
+    // Each new doc is an entry with no area yet, counted as `write_tail` will count it.
+    let tail = cost::Tail {
+        sort_entries: true,
+        entries,
+        group_areas: docs.len().min(areas_guess(state, entries)),
+        feature_pages: docs.len(),
+        areas: areas_guess(state, entries),
+    };
     let dollars = cost::lead_cost(&config.models, prompt_chars, open.len())
         + cost::writer_cost(&config.models, docs.iter().copied())
         + cost::writer_cost(&config.models, rewrites.iter().copied())
-        + cost::overview_cost(&config.models);
+        + cost::tail_cost(&config.models, &tail);
     let rewriting = if rewrites.is_empty() {
         String::new()
     } else {
@@ -628,4 +678,123 @@ fn finish_map(state: &mut State, config: &Config, snapshot: &Snapshot) -> Result
     state.sources.retain(|s| known.contains(s.name.as_str()));
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::map::model::{DocStatus, Overview, UnitRecord, DOC_FORMAT};
+
+    fn part(slug: &str, area: &str, feature: &str) -> Entry {
+        Entry {
+            slug: slug.into(),
+            name: slug.into(),
+            area: Some(area.into()),
+            group: Some(feature.into()),
+            what_it_does: Some(format!("Does {slug}.")),
+            doc: DocStatus::Written,
+            format: DOC_FORMAT,
+            ..Entry::default()
+        }
+    }
+
+    /// Bookings (three parts in two features) and Billing (one part), everything written and current.
+    fn current() -> State {
+        let mut state = State::new();
+
+        for entry in [part("slots", "Bookings", "Table booking"), part("confirm", "Bookings", "Table booking"), part("queue", "Bookings", "Waitlist"), part("invoice", "Billing", "Invoices")] {
+            state.units.insert(entry.slug.clone(), UnitRecord { id: entry.slug.clone(), entry: Some(entry.slug.clone()), fingerprint: "1".into(), written_fingerprint: Some("1".into()), ..UnitRecord::default() });
+            state.entries.insert(entry.slug.clone(), entry);
+        }
+
+        state.sync_areas();
+
+        for slug in ["bookings", "billing"] {
+            state.areas.get_mut(slug).unwrap().grouped_from = Some(state.grouping_input_hash(slug));
+        }
+
+        state.sync_features();
+
+        for id in state.features.keys().cloned().collect::<Vec<_>>() {
+            let hash = state.feature_input_hash(&id);
+            let feature = state.features.get_mut(&id).unwrap();
+            feature.doc = DocStatus::Written;
+            feature.written_from = Some(hash);
+        }
+
+        for slug in ["bookings", "billing"] {
+            let hash = state.area_input_hash(slug);
+            let area = state.areas.get_mut(slug).unwrap();
+            area.doc = DocStatus::Written;
+            area.written_from = Some(hash);
+        }
+
+        state.taxonomy_from = Some(state.taxonomy_input_hash());
+        state.overview = Some(Overview::default());
+        state
+    }
+
+    fn tail(state: &State) -> cost::Tail {
+        let pending: Vec<&String> = state.entries.keys().filter(|slug| state.ready_to_write(slug)).collect();
+
+        write_tail(state, &pending)
+    }
+
+    #[test]
+    fn a_current_map_has_only_its_overview_left_to_price() {
+        let state = current();
+
+        assert!(!state.has_unwritten_tail());
+        assert_eq!(tail(&state), cost::Tail { entries: 4, ..cost::Tail::default() });
+    }
+
+    #[test]
+    fn a_map_from_before_features_is_priced_for_every_grouping_and_page_with_no_doc_pending() {
+        let mut state = current();
+        state.features.clear();
+
+        for area in state.areas.values_mut() {
+            area.grouped_from = None;
+        }
+
+        // Bookings: three parts, so one page at least; Billing: one part, one page. Both area pages follow.
+        assert_eq!(tail(&state), cost::Tail { sort_entries: false, entries: 4, group_areas: 2, feature_pages: 2, areas: 2 });
+        assert!(state.has_unwritten_tail());
+    }
+
+    #[test]
+    fn a_stale_grouping_prices_its_own_area_and_a_stale_page_its_own_feature() {
+        let mut state = current();
+        state.areas.get_mut("billing").unwrap().grouped_from = Some("old".into());
+        state.features.get_mut("billing/invoices").unwrap().written_from = None;
+        state.features.get_mut("bookings/waitlist").unwrap().written_from = None;
+
+        // The Billing page is counted with its grouping, not twice.
+        assert_eq!(tail(&state), cost::Tail { sort_entries: false, entries: 4, group_areas: 1, feature_pages: 2, areas: 1 });
+    }
+
+    #[test]
+    fn a_changed_part_prices_its_feature_page_and_no_grouping() {
+        let mut state = current();
+        state.units.get_mut("queue").unwrap().fingerprint = "2".into();
+
+        assert_eq!(tail(&state), cost::Tail { sort_entries: true, entries: 4, group_areas: 0, feature_pages: 1, areas: 2 });
+    }
+
+    #[test]
+    fn a_part_with_no_prose_or_no_area_yet_prices_the_grouping_it_will_cause() {
+        let mut state = current();
+        let queue = state.entries.get_mut("queue").unwrap();
+        queue.what_it_does = None;
+        queue.doc = DocStatus::Failed;
+        state.areas.get_mut("bookings").unwrap().grouped_from = Some(state.grouping_input_hash("bookings"));
+
+        assert_eq!(tail(&state).group_areas, 1, "its first prose regroups its area");
+
+        state.entries.get_mut("queue").unwrap().area = None;
+        state.taxonomy_from = Some(state.taxonomy_input_hash());
+
+        // The area it left is regrouped, and so is the one it lands in, with a page for its feature.
+        assert_eq!(tail(&state), cost::Tail { sort_entries: true, entries: 4, group_areas: 2, feature_pages: 2, areas: 2 });
+    }
 }

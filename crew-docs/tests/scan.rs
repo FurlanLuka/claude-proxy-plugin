@@ -760,3 +760,430 @@ fn with_nothing_left_in_the_budget_renamed_code_is_not_asked_about() {
     assert!(error.downcast_ref::<SpendRefused>().is_some(), "{error:#}");
     assert!(llm.calls().is_empty(), "{:?}", tasks(&llm.calls()));
 }
+
+fn keys(llm: &ScriptedLlm, task: Task) -> Vec<String> {
+    let mut keys: Vec<String> = llm.calls().into_iter().filter(|c| c.task == task).map(|c| c.key).collect();
+    keys.sort();
+    keys
+}
+
+/// Every feature page under an area, by file name.
+fn feature_pages(fixture: &Fixture, area: &str) -> Vec<(String, String)> {
+    let mut pages: Vec<(String, String)> = std::fs::read_dir(fixture.output().join("areas").join(area))
+        .map(|dir| dir.flatten().map(|f| (f.file_name().to_string_lossy().into_owned(), path_text(&f.path()))).collect())
+        .unwrap_or_default();
+    pages.sort();
+    pages
+}
+
+#[test]
+fn parts_are_grouped_into_features_with_a_page_each() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&llm));
+    let state = fixture.state();
+    let (tasks_entry, reminders) = (fixture.owner("tasks.js#createTask"), fixture.owner("reminders.js#remindTask"));
+
+    // The scripted grouping puts parts whose names start alike in one feature.
+    assert_eq!(state.features.keys().collect::<Vec<_>>(), vec!["core/get", "core/lib", "core/post"]);
+    assert_eq!(state.feature_members("core/post").iter().map(|e| e.slug.clone()).collect::<Vec<_>>(), vec![tasks_entry, reminders.clone()]);
+    assert!(state.entries.values().all(|e| e.group.is_some()), "every part with an area is in a feature");
+    assert!(state.features.values().all(|f| f.doc == DocStatus::Written && f.area == "core"));
+    assert!(!state.has_unwritten_work());
+
+    let calls = llm.calls();
+    let grouping: Vec<_> = calls.iter().filter(|c| c.task == Task::Features).collect();
+    assert_eq!(grouping.len(), 1, "one call per area");
+    assert_eq!((grouping[0].key.as_str(), grouping[0].model.as_str()), ("core", config.models.lead.as_str()));
+    assert!(!grouping[0].prompt.contains("current feature:"), "a first grouping has nothing to keep");
+    assert_eq!(keys(&llm, Task::FeaturePage), vec!["core/get", "core/lib", "core/post"]);
+    assert!(calls.iter().filter(|c| c.task == Task::FeaturePage).all(|c| c.model == config.models.writer));
+
+    for (name, page) in feature_pages(&fixture, "core") {
+        let id = format!("core/{}", name.trim_end_matches(".md"));
+        assert!(page.contains(&ScriptedLlm::marker(&id)), "{name} lacks its own prose: {page}");
+    }
+
+    let page = path_text(&fixture.output().join("areas/core/post.md"));
+    assert!(page.contains("Feature · area: [Core](../core.md) · 2 parts"), "{page}");
+    assert!(page.contains(&format!("- [POST /tasks/:id/remind](../../features/{reminders}.md)")), "{page}");
+
+    let part = path_text(&fixture.output().join(format!("features/{reminders}.md")));
+    assert!(part.contains("area: [Core](../areas/core.md) · part of [POST](../areas/core/post.md)"), "{part}");
+
+    let overview = path_text(&fixture.output().join("overview.md"));
+    assert!(overview.contains("3 features · 4 parts"), "{overview}");
+    assert!(overview.contains(&format!("- [POST](areas/core/post.md): MARK[core/post] is one thing people do with the product.\n  - [POST /tasks](features/{}.md)", fixture.owner("tasks.js#createTask"))), "{overview}");
+
+    // The area page and the overview are written from the features.
+    let area_prompt = &calls.iter().find(|c| c.task == Task::Area).unwrap().prompt;
+    let overview_prompt = &calls.iter().find(|c| c.task == Task::Overview).unwrap().prompt;
+    assert!(area_prompt.contains("- feature: POST: MARK[core/post] is one thing people do with the product.\n  - part: POST /tasks (feature)"), "{area_prompt}");
+    assert!(overview_prompt.contains("Area: Core\n- GET: MARK[core/get] is one thing people do with the product. (parts: GET /export)"), "{overview_prompt}");
+}
+
+#[test]
+fn a_second_scan_of_an_unchanged_map_makes_no_calls_and_touches_no_page() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&llm));
+    let (features, pages) = (fixture.state().features, feature_pages(&fixture, "core"));
+    llm.clear_calls();
+
+    let summary = scan(&config, Some(&llm));
+
+    assert_eq!(llm.calls(), vec![]);
+    assert_eq!(summary.dollars, 0.0);
+    assert_eq!(fixture.state().features, features);
+    assert_eq!(feature_pages(&fixture, "core"), pages);
+}
+
+#[test]
+fn a_rejected_grouping_is_asked_for_once_more_and_the_second_answer_is_taken() {
+    let fixture = Fixture::task_app();
+    let llm = fake();
+    llm.fail(Task::Features, "core", vec![Failure::BadAnswer]);
+
+    scan(&fixture.config(&["api"], 3), Some(&llm));
+    let prompts: Vec<String> = llm.calls().into_iter().filter(|c| c.task == Task::Features).map(|c| c.prompt).collect();
+
+    assert_eq!(prompts.len(), 2);
+    assert!(prompts[1].starts_with(&prompts[0]) && prompts[1].contains("unknown part invented-part") && prompts[1].contains("is not placed"), "{}", prompts[1]);
+    assert_eq!(fixture.state().features.len(), 3);
+    assert!(!fixture.state().has_unwritten_work());
+}
+
+#[test]
+fn an_area_whose_first_grouping_fails_twice_gets_no_page_until_the_next_run_groups_it() {
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let llm = fake();
+    llm.fail(Task::Features, "core", vec![Failure::BadAnswer, Failure::BadAnswer]);
+
+    let summary = scan(&config, Some(&llm));
+    let state = fixture.state();
+
+    assert_eq!(summary.failed, 0, "the docs are fine");
+    assert_eq!(keys(&llm, Task::Features), vec!["core", "core"], "one retry, no more");
+    assert_eq!(keys(&llm, Task::FeaturePage), Vec::<String>::new());
+    assert_eq!(keys(&llm, Task::Area), Vec::<String>::new());
+    assert!(state.features.is_empty() && state.areas["core"].grouped_from.is_none());
+    assert!(state.entries.values().all(|e| e.group.is_none()));
+    assert!(feature_pages(&fixture, "core").is_empty());
+    assert!(state.has_unwritten_work(), "serve runs again for it");
+    // The parts are listed under their area all the same.
+    assert!(path_text(&fixture.output().join("areas/core.md")).contains("## Parts\n\n- [GET /export]"));
+
+    llm.clear_calls();
+    scan(&config, Some(&llm));
+
+    assert_eq!(keys(&llm, Task::Features), vec!["core"]);
+    assert_eq!(keys(&llm, Task::Area), vec!["core"]);
+    assert_eq!(writer_keys(&llm.calls()), Vec::<String>::new());
+    assert_eq!(fixture.state().features.len(), 3);
+    assert!(!fixture.state().has_unwritten_work());
+}
+
+/// A second commit for the task app: an invoices feature of its own.
+const INVOICES: &[(&str, &str)] = &[
+    (
+        "routes.js",
+        "app.post('/tasks', createTask)\napp.put('/tasks/:id', updateTask)\napp.post('/tasks/:id/remind', remindTask)\napp.get('/export', exportCsv)\napp.post('/invoices', createInvoice)\n",
+    ),
+    ("billing.js", "function createInvoice() {\n  const lines = invoiceLines()\n  return total(lines)\n}\n\nfunction invoiceLines() {\n  return [1, 2]\n}\n\nfunction total(lines) {\n  return lines.length\n}\n"),
+];
+
+#[test]
+fn a_regrouping_that_fails_twice_keeps_the_features_the_area_had() {
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let llm = fake();
+    scan(&config, Some(&llm));
+    let before = fixture.state();
+    let pages = feature_pages(&fixture, "core");
+    llm.clear_calls();
+    llm.fail(Task::Features, "core", vec![Failure::BadAnswer, Failure::BadAnswer]);
+
+    fixture.commit("api", INVOICES);
+    scan(&config, Some(&llm));
+    let state = fixture.state();
+    let invoices = fixture.owner("billing.js#createInvoice");
+    let asked: Vec<String> = llm.calls().into_iter().filter(|c| c.task == Task::Features).map(|c| c.prompt).collect();
+
+    assert!(!before.entries.contains_key(&invoices), "the new code is an entry of its own");
+    assert_eq!(asked.len(), 2);
+    assert!(asked[0].contains("  current feature: POST\n"), "a regrouping is shown what to keep: {}", asked[0]);
+    assert_eq!(state.features, before.features);
+    assert_eq!(feature_pages(&fixture, "core"), pages);
+    assert_eq!(keys(&llm, Task::FeaturePage), Vec::<String>::new());
+    assert_eq!(keys(&llm, Task::Area), Vec::<String>::new());
+
+    for (slug, entry) in &before.entries {
+        assert_eq!(state.entries[slug].group, entry.group, "{slug}");
+    }
+
+    assert_eq!(state.entries[&invoices].area.as_deref(), Some("Core"));
+    assert_eq!(state.entries[&invoices].group, None);
+    assert!(path_text(&fixture.output().join("areas/core.md")).contains(&format!("- Not in a feature yet\n  - [POST /invoices](../features/{invoices}.md)")));
+    assert!(state.has_unwritten_work());
+
+    llm.clear_calls();
+    scan(&config, Some(&llm));
+
+    assert_eq!(keys(&llm, Task::Features), vec!["core"]);
+    assert_eq!(fixture.state().entries[&invoices].group.as_deref(), Some("POST"));
+    assert_eq!(keys(&llm, Task::FeaturePage), vec!["core/post"], "only the feature that gained a part");
+    assert!(!fixture.state().has_unwritten_work());
+}
+
+/// An area answer: the entries in `tasks` go to "Tasks", every other entry of `state` to "Platform".
+fn sorted_in_two(state: &crew_docs::map::model::State, tasks: &[&String]) -> Failure {
+    let assignments: Vec<serde_json::Value> = state
+        .entries
+        .keys()
+        .map(|slug| serde_json::json!({ "slug": slug, "area": if tasks.contains(&slug) { "Tasks" } else { "Platform" } }))
+        .collect();
+
+    Failure::Reply(serde_json::json!({ "assignments": assignments }))
+}
+
+/// The task app scanned into two areas: its tasks and reminders in "Tasks", export and the shared
+/// code in "Platform".
+fn task_app_in_two_areas() -> (Fixture, crew_docs::config::Config, ScriptedLlm) {
+    // The slugs the scripted lead gives are the same on every scan of the same code.
+    let probe = Fixture::task_app();
+    scan(&probe.config(&["api"], 3), Some(&fake()));
+    let tasks = [probe.owner("tasks.js#createTask"), probe.owner("reminders.js#remindTask")];
+
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    let llm = fake();
+    llm.fail(Task::Taxonomy, "areas", vec![sorted_in_two(&probe.state(), &tasks.iter().collect::<Vec<_>>())]);
+    scan(&config, Some(&llm));
+    llm.clear_calls();
+
+    (fixture, config, llm)
+}
+
+#[test]
+fn a_new_part_in_one_area_leaves_the_other_areas_features_and_pages_untouched() {
+    let probe = Fixture::task_app();
+    let probe_config = probe.config(&["api"], 3);
+    scan(&probe_config, Some(&fake()));
+    probe.commit("api", INVOICES);
+    scan(&probe_config, Some(&fake()));
+    let tasks = [probe.owner("tasks.js#createTask"), probe.owner("reminders.js#remindTask"), probe.owner("billing.js#createInvoice")];
+
+    let (fixture, config, llm) = task_app_in_two_areas();
+    let before = fixture.state();
+    let platform_pages = feature_pages(&fixture, "platform");
+    let platform_page = path_text(&fixture.output().join("areas/platform.md"));
+
+    assert_eq!(before.features.keys().collect::<Vec<_>>(), vec!["platform/get", "platform/lib", "tasks/post"]);
+    assert_eq!(platform_pages.len(), 2);
+
+    // The entry list changed, so every entry is sorted again; the new one lands in Tasks.
+    llm.fail(Task::Taxonomy, "areas", vec![sorted_in_two(&probe.state(), &tasks.iter().collect::<Vec<_>>())]);
+    fixture.commit("api", INVOICES);
+    scan(&config, Some(&llm));
+    let state = fixture.state();
+
+    assert_eq!(keys(&llm, Task::Taxonomy), vec!["areas"]);
+    assert_eq!(state.entries[&tasks[2]].area.as_deref(), Some("Tasks"));
+    assert_eq!(keys(&llm, Task::Features), vec!["tasks"], "only the area that gained a part is grouped again");
+    assert_eq!(keys(&llm, Task::FeaturePage), vec!["tasks/post"]);
+    assert_eq!(keys(&llm, Task::Area), vec!["tasks"]);
+    assert_eq!(state.feature_members("tasks/post").len(), 3);
+
+    for id in ["platform/get", "platform/lib"] {
+        assert_eq!(state.features[id], before.features[id], "{id}");
+    }
+
+    for entry in before.entries.values().filter(|e| e.area.as_deref() == Some("Platform")) {
+        assert_eq!(state.entries[&entry.slug].group, entry.group, "sorting into areas keeps {}'s feature", entry.slug);
+    }
+
+    assert_eq!(state.areas["platform"], before.areas["platform"]);
+    assert_eq!(feature_pages(&fixture, "platform"), platform_pages);
+    assert_eq!(path_text(&fixture.output().join("areas/platform.md")), platform_page);
+}
+
+#[test]
+fn a_part_whose_text_changes_rewrites_only_its_feature_page_its_area_page_and_the_overview() {
+    let (fixture, config, llm) = task_app_in_two_areas();
+    let reminders = fixture.owner("reminders.js#remindTask");
+    let platform_pages = feature_pages(&fixture, "platform");
+    let new_doc = serde_json::json!({
+        "what_it_does": "Reminders now go out a day early.",
+        "walkthrough": "The day before a task is due, its owner gets an email.",
+        "how_it_works": "It runs the code below in order.",
+        "functions_mentioned": []
+    });
+    llm.fail(Task::Writer, &reminders, vec![Failure::Reply(new_doc.clone())]);
+    llm.fail(Task::SmallWriter, &reminders, vec![Failure::Reply(new_doc)]);
+
+    fixture.commit("api", &[("reminders.js", "function remindTask() {\n  const due = findDue()\n  if (due.length) sendEmail(due)\n  log()\n}\n\nfunction findDue() {\n  return db()\n}\n")]);
+    scan(&config, Some(&llm));
+
+    assert_eq!(writer_keys(&llm.calls()), vec![reminders.clone()]);
+    assert_eq!(keys(&llm, Task::FeaturePage), vec!["tasks/post"]);
+    assert_eq!(keys(&llm, Task::Area), vec!["tasks"]);
+    assert_eq!(keys(&llm, Task::Overview), vec!["overview"]);
+    assert_eq!(llm.calls().len(), 4, "{:?}", tasks(&llm.calls()));
+    assert!(llm.calls().iter().find(|c| c.task == Task::FeaturePage).unwrap().prompt.contains("Reminders now go out a day early."));
+    assert_eq!(feature_pages(&fixture, "platform"), platform_pages);
+    assert!(!fixture.state().has_unwritten_work());
+}
+
+#[test]
+fn a_part_that_moves_to_another_area_leaves_no_feature_page_behind() {
+    let (fixture, config, llm) = task_app_in_two_areas();
+    let export = fixture.owner("export.js#exportCsv");
+    let mut state = fixture.state();
+    let mut tasks: Vec<&String> = state.entries.values().filter(|e| e.area.as_deref() == Some("Tasks")).map(|e| &e.slug).collect();
+    tasks.push(&export);
+
+    assert!(fixture.output().join("areas/platform/get.md").exists());
+    assert_eq!(state.entries[&export].group.as_deref(), Some("GET"));
+
+    // The next sorting puts the export with the tasks.
+    llm.fail(Task::Taxonomy, "areas", vec![sorted_in_two(&state, &tasks)]);
+    state.taxonomy_from = None;
+    crew_docs::map::store::save_state(&config.output, &state).unwrap();
+    scan(&config, Some(&llm));
+    let state = fixture.state();
+
+    assert_eq!(state.features.keys().collect::<Vec<_>>(), vec!["platform/lib", "tasks/get", "tasks/post"]);
+    assert!(!fixture.output().join("areas/platform/get.md").exists());
+    assert!(fixture.output().join("areas/tasks/get.md").exists());
+    assert_eq!(keys(&llm, Task::Features), vec!["platform", "tasks"], "both areas changed");
+    assert_eq!(keys(&llm, Task::FeaturePage), vec!["tasks/get"]);
+    assert!(path_text(&fixture.output().join(format!("features/{export}.md"))).contains("part of [GET](../areas/tasks/get.md)"));
+    assert!(!fixture.state().has_unwritten_work());
+}
+
+#[test]
+fn a_feature_whose_last_part_is_deleted_loses_its_page() {
+    let (fixture, config, llm) = task_app_in_two_areas();
+    let export = fixture.owner("export.js#exportCsv");
+    let pages = feature_pages(&fixture, "tasks");
+    let mut left = fixture.state();
+    left.entries.remove(&export);
+    let tasks: Vec<&String> = left.entries.values().filter(|e| e.area.as_deref() == Some("Tasks")).map(|e| &e.slug).collect();
+    llm.fail(Task::Taxonomy, "areas", vec![sorted_in_two(&left, &tasks)]);
+
+    fixture.git("api", &["rm", "-q", "export.js"]);
+    fixture.commit(
+        "api",
+        &[("routes.js", "app.post('/tasks', createTask)\napp.put('/tasks/:id', updateTask)\napp.post('/tasks/:id/remind', remindTask)\n")],
+    );
+    scan(&config, Some(&llm));
+
+    assert_eq!(fixture.state().features.keys().collect::<Vec<_>>(), vec!["platform/lib", "tasks/post"]);
+    assert!(!fixture.output().join("areas/platform/get.md").exists());
+    assert!(fixture.output().join("areas/platform/lib.md").exists());
+    assert_eq!(feature_pages(&fixture, "tasks"), pages);
+    assert!(!path_text(&fixture.output().join("overview.md")).contains("areas/platform/get.md"));
+    assert!(!fixture.state().has_unwritten_work());
+}
+
+#[test]
+fn a_map_from_before_features_is_grouped_with_no_doc_pending_and_the_budget_gate_prices_it_first() {
+    use crew_docs::pipeline::cost::{CostGate, SpendRefused};
+    use crew_docs::pipeline::run::ScanOptions;
+
+    let fixture = Fixture::task_app();
+    let config = fixture.config(&["api"], 3);
+    scan(&config, Some(&fake()));
+    let mut state = fixture.state();
+    state.features.clear();
+    let area = state.areas.get_mut("core").unwrap();
+    area.grouped_from = None;
+    area.written_from = Some("the page's older format".into());
+
+    for entry in state.entries.values_mut() {
+        entry.group = Some("An old group".into());
+    }
+
+    crew_docs::map::store::save_state(&config.output, &state).unwrap();
+    std::fs::remove_dir_all(fixture.output().join("areas/core")).unwrap();
+    let month = &crew_docs::util::today()[..7];
+    let gate = CostGate::budget(state.month_spend(month), month);
+    let llm = fake();
+    let quiet = |_: &str| {};
+
+    let error = crew_docs::pipeline::scan::run(&config, &ScanOptions { llm: Some(&llm), progress: &quiet, gate: Some(&gate), part_chars: None, checker: None })
+        .unwrap_err();
+
+    assert!(error.downcast_ref::<SpendRefused>().is_some(), "{error:#}");
+    assert!(llm.calls().is_empty(), "{:?}", tasks(&llm.calls()));
+    assert!(fixture.state().run.paused);
+
+    scan(&config, Some(&llm));
+    let grouping = llm.calls().into_iter().find(|c| c.task == Task::Features).expect("the area is grouped");
+
+    assert!(!grouping.prompt.contains("An old group"), "what the parts carried before was never a feature");
+    assert_eq!(keys(&llm, Task::FeaturePage), vec!["core/get", "core/lib", "core/post"]);
+    assert_eq!(keys(&llm, Task::Area), vec!["core"]);
+    assert!(!tasks(&llm.calls()).iter().any(|t| matches!(t, Task::Lead | Task::Writer | Task::SmallWriter | Task::Taxonomy)), "{:?}", tasks(&llm.calls()));
+    assert!(fixture.state().entries.values().all(|e| e.group.as_deref() != Some("An old group")));
+    assert!(!fixture.state().has_unwritten_work());
+}
+
+#[test]
+fn a_run_stopped_before_the_second_look_takes_it_on_the_next_run_and_only_once() {
+    let fixture = Fixture::task_app();
+    let config = shop(&fixture);
+    let (llm, checker) = (fake(), crew_docs::testing::ScriptedChecker::new());
+    scan(&config, Some(&llm));
+    let billing = "billing/invoice.js#createInvoice";
+
+    // What a run stopped right after drawing boundaries leaves: entries placed, none looked at, no doc.
+    let mut state = fixture.state();
+
+    for entry in state.entries.values_mut() {
+        entry.looked = false;
+        entry.doc = DocStatus::Pending;
+        entry.what_it_does = None;
+        entry.walkthrough = None;
+        entry.how_it_works = None;
+    }
+
+    for unit in state.units.values_mut() {
+        unit.written_fingerprint = None;
+    }
+
+    state.run.running = true;
+    crew_docs::map::store::save_state(&config.output, &state).unwrap();
+    assert_ne!(fixture.owner("billing/receipt.js#formatReceipt"), fixture.owner(billing), "without the decision model the file stays");
+    llm.clear_calls();
+
+    common::scan_checked(&config, &llm, &checker);
+    let asked = checker.asked();
+    let state = fixture.state();
+
+    assert!(!tasks(&llm.calls()).contains(&Task::Lead), "nothing was drawn in this run");
+    assert!(asked > 0, "the look is owed to the entries, not to the run that drew them");
+    assert_eq!(fixture.owner("billing/receipt.js#formatReceipt"), fixture.owner(billing));
+    assert!(state.entries.values().all(|e| e.looked && e.doc == DocStatus::Written));
+
+    common::scan_checked(&config, &llm, &checker);
+
+    assert_eq!(checker.asked(), asked);
+}
+
+#[test]
+fn a_first_scan_marks_every_entry_as_looked_at_with_or_without_a_model() {
+    let fixture = Fixture::task_app();
+    scan(&fixture.config(&["api"], 3), Some(&fake()));
+
+    assert!(fixture.state().entries.values().all(|e| e.looked));
+
+    // Drafts are redrawn before anything is written for them, so the look waits for the real entries.
+    let drafts = Fixture::task_app();
+    scan(&drafts.config(&["api"], 3), None);
+
+    assert!(drafts.state().entries.values().all(|e| e.provisional && !e.looked));
+}

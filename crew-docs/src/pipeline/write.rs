@@ -6,17 +6,18 @@ use anyhow::Result;
 use tracing::{info, warn};
 
 use crate::agents::llm::{Effort, Llm, LlmError, LlmRequest, LlmResponse, Task, Usage};
+use crate::agents::features::{self, Grouping};
 use crate::agents::{area, overview, taxonomy};
 use crate::agents::writer::{self, UsedSystem, WriterInput, WriterOutput};
 use crate::config::Config;
 use crate::map::catchup::{writer_size, WriterSize};
-use crate::map::model::{DocStatus, EntryKind, State, DOC_FORMAT, STEP_AREAS, STEP_AREA_PAGES, STEP_DOCS, STEP_OVERVIEW};
-use crate::map::render::{clean_model_text, render_area, render_entry, render_overview};
+use crate::map::model::{DocStatus, Entry, EntryKind, State, DOC_FORMAT, STEP_AREAS, STEP_AREA_PAGES, STEP_DOCS, STEP_OVERVIEW};
+use crate::map::render::{clean_model_text, render_area, render_entry, render_feature, render_overview};
 use crate::map::store;
 use crate::pipeline::cost;
 use crate::pipeline::run::{save, set_step, Progress, Snapshot};
 use crate::pipeline::workers::{self, Owner};
-use crate::util::today;
+use crate::util::{slugify, today};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub struct Outcome {
@@ -35,7 +36,28 @@ pub fn render_all(output: &Path, state: &State) -> Result<()> {
         store::write_area(output, slug, &render_area(state, slug))?;
     }
 
+    for id in state.features.keys() {
+        store::write_feature(output, id, &render_feature(state, id))?;
+    }
+
     store::write_overview(output, &render_overview(state))
+}
+
+/// Makes the areas and features match what entries carry and removes the pages of those that are
+/// gone. Returns whether any went: the overview then lists something that no longer exists.
+pub fn sync_pages(output: &Path, state: &mut State) -> Result<bool> {
+    let areas = state.sync_areas();
+    let features = state.sync_features();
+
+    for id in &features {
+        store::delete_feature(output, id)?;
+    }
+
+    for slug in &areas {
+        store::delete_area(output, slug)?;
+    }
+
+    Ok(!areas.is_empty() || !features.is_empty())
 }
 
 pub struct WriteJob {
@@ -117,9 +139,11 @@ pub fn write_docs(
 
     let outcome = owner.outcome;
     assign_areas(state, config, llm, progress)?;
+    group_features(state, config, llm, progress)?;
+    write_features(state, config, llm, progress)?;
 
-    // The overview is written from the docs, not from the area pages, so it is asked for while they
-    // are being written.
+    // The overview is written from the docs and the feature pages, not from the area pages, so it is
+    // asked for while they are being written.
     let stale = state.overview_stale || state.overview.is_none() || !state.areas_needing_write().is_empty();
     let request = (stale && !state.entries.is_empty()).then(|| overview_request(state, config));
     let answer = std::thread::scope(|scope| -> Result<_> {
@@ -471,9 +495,25 @@ const OVERVIEW_BASE_TOKENS: u32 = 8_000;
 const OVERVIEW_TOKENS_PER_ENTRY: u32 = 120;
 const TAXONOMY_BASE_TOKENS: u32 = 8_000;
 const TAXONOMY_TOKENS_PER_ENTRY: u32 = 80;
+const GROUPING_BASE_TOKENS: u32 = 6_000;
+const GROUPING_TOKENS_PER_PART: u32 = 80;
+/// A grouping is asked for this many times before the area keeps the one it had.
+const GROUPING_ATTEMPTS: usize = 2;
+const FEATURE_PAGE_TOKENS: u32 = 4_000;
+const AREA_PAGE_TOKENS: u32 = 4_000;
 
-/// Sorts entries into product areas and groups from their written docs, when the entry list changed
-/// since the last time. One call; a rejected answer gets one retry, then the old placement stays.
+/// Gives an entry its area. A feature belongs to one area, so an entry that changes area leaves its
+/// feature behind; one that stays keeps it, whatever the sorting renamed around it.
+fn place_in_area(entry: &mut Entry, area: String) {
+    if entry.area.as_deref().map(slugify) != Some(slugify(&area)) {
+        entry.group = None;
+    }
+
+    entry.area = Some(area);
+}
+
+/// Sorts entries into product areas from their written docs, when the entry list changed since the
+/// last time. One call; a rejected answer gets one retry, then the old placement stays.
 fn assign_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Progress) -> Result<()> {
     let output = config.output.clone();
 
@@ -510,20 +550,15 @@ fn assign_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Pro
 
         match taxonomy::parse(response.value, state) {
             Ok(placed) => {
-                for (slug, (area, group)) in placed {
+                for (slug, area) in placed {
                     if let Some(entry) = state.entries.get_mut(&slug) {
-                        entry.area = Some(area);
-                        entry.group = group;
+                        place_in_area(entry, area);
                     }
                 }
 
                 state.taxonomy_from = Some(state.taxonomy_input_hash());
                 state.overview_stale = true;
-
-                for slug in state.sync_areas() {
-                    store::delete_area(&output, &slug)?;
-                }
-
+                sync_pages(&output, state)?;
                 render_all(&output, state)?;
                 progress(&format!("✓ product areas: {}", state.areas.len()));
                 return Ok(());
@@ -543,18 +578,237 @@ fn assign_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Pro
     Ok(())
 }
 
-/// Rewrites the page of every area whose entries' plain sections changed. One small call each, from
-/// text only; a failure leaves that page for the next run.
+struct GroupJob {
+    area: String,
+    name: String,
+    request: LlmRequest,
+    parts: BTreeSet<String>,
+    /// What the grouping is made from, recorded on the area once it is applied.
+    grouped_from: String,
+}
+
+struct GroupResult {
+    outcome: Result<Grouping, String>,
+    /// One per call made, whether or not its answer was taken.
+    usage: Vec<Usage>,
+}
+
+/// Groups the entries of every area whose entries changed since its last grouping into features. One
+/// call per area, side by side; a rejected answer gets one retry. An area whose grouping fails keeps
+/// the features it had and is asked about again on the next run.
+fn group_features(state: &mut State, config: &Config, llm: &dyn Llm, progress: Progress) -> Result<()> {
+    let output = config.output.clone();
+    let jobs: Vec<GroupJob> = state.areas_needing_grouping().iter().map(|slug| group_job(state, config, slug)).collect();
+
+    if jobs.is_empty() {
+        return Ok(());
+    }
+
+    let mut regrouped = false;
+
+    for batch in jobs.chunks(config.workers.max(1)) {
+        set_step(state, STEP_AREAS, None);
+        state.run.phase = match batch {
+            [job] => format!("grouping features: {}", job.name),
+            _ => format!("grouping the features of {} areas", batch.len()),
+        };
+        save(&output, state)?;
+
+        let results: Vec<GroupResult> = std::thread::scope(|scope| {
+            let calls: Vec<_> = batch.iter().map(|job| scope.spawn(move || group_area(llm, job))).collect();
+
+            calls.into_iter().map(|call| call.join().expect("grouping call panicked")).collect()
+        });
+
+        for (job, result) in batch.iter().zip(results) {
+            for usage in &result.usage {
+                cost::record_usage(state, &job.request.model, usage);
+            }
+
+            match result.outcome {
+                Ok(grouping) => {
+                    let features: BTreeSet<&String> = grouping.values().collect();
+                    progress(&format!("✓ features of {}: {}", job.name, features.len()));
+                    regrouped |= apply_grouping(state, job, &grouping);
+                }
+                Err(error) => {
+                    warn!(area = %job.area, %error, "feature grouping failed");
+                    progress(&format!("✗ features of {}: {error}", job.name));
+                }
+            }
+        }
+    }
+
+    if sync_pages(&output, state)? || regrouped {
+        state.overview_stale = true;
+    }
+
+    render_all(&output, state)
+}
+
+fn group_job(state: &State, config: &Config, area_slug: &str) -> GroupJob {
+    let area = &state.areas[area_slug];
+    let parts: BTreeSet<String> = state.area_members(area_slug).iter().map(|e| e.slug.clone()).collect();
+
+    GroupJob {
+        area: area_slug.to_string(),
+        name: area.name.clone(),
+        request: LlmRequest {
+            task: Task::Features,
+            key: area_slug.to_string(),
+            model: config.models.lead.clone(),
+            effort: Effort::Medium,
+            system: features::GROUP_SYSTEM.into(),
+            prompt: features::group_prompt(state, area_slug, area.grouped_from.is_some()),
+            schema: features::group_schema(),
+            // One line per part: the answer grows with the area.
+            max_tokens: GROUPING_BASE_TOKENS + GROUPING_TOKENS_PER_PART * parts.len() as u32,
+        },
+        grouped_from: state.grouping_input_hash(area_slug),
+        parts,
+    }
+}
+
+/// Runs on its own thread: one call, a check, and one retry that is told what was wrong. A call that
+/// fails outright is not repeated: asking again now would fail the same way.
+fn group_area(llm: &dyn Llm, job: &GroupJob) -> GroupResult {
+    let mut request = job.request.clone();
+    let mut usage = Vec::new();
+    let mut rejected = String::new();
+
+    for attempt in 0..GROUPING_ATTEMPTS {
+        let response = match llm.call(&request) {
+            Ok(response) => response,
+            Err(error) => return GroupResult { outcome: Err(error.to_string()), usage },
+        };
+        usage.push(response.usage);
+
+        match features::parse_groups(response.value, &job.parts) {
+            Ok(grouping) => return GroupResult { outcome: Ok(grouping), usage },
+            Err(errors) => {
+                warn!(area = %job.area, attempt, ?errors, "feature grouping rejected");
+                rejected = errors.join("; ");
+                request.prompt = writer::retry_prompt(&job.request.prompt, &errors);
+            }
+        }
+    }
+
+    GroupResult { outcome: Err(rejected), usage }
+}
+
+/// Puts each part under the feature the grouping names and records what the grouping was made from.
+/// Returns whether the area's features changed: a part under another name, or an area's first features.
+fn apply_grouping(state: &mut State, job: &GroupJob, grouping: &Grouping) -> bool {
+    let mut changed = false;
+
+    for (slug, feature) in grouping {
+        if let Some(entry) = state.entries.get_mut(slug) {
+            changed |= entry.group.as_ref() != Some(feature);
+            entry.group = Some(feature.clone());
+        }
+    }
+
+    if let Some(area) = state.areas.get_mut(&job.area) {
+        changed |= area.grouped_from.is_none();
+        area.grouped_from = Some(job.grouped_from.clone());
+    }
+
+    changed
+}
+
+/// Asks for pages that do not depend on each other side by side; the answers come back in order.
+fn call_side_by_side(llm: &dyn Llm, requests: &[&LlmRequest]) -> Vec<Result<LlmResponse, LlmError>> {
+    std::thread::scope(|scope| {
+        let calls: Vec<_> = requests.iter().map(|request| scope.spawn(move || llm.call(request))).collect();
+
+        calls.into_iter().map(|call| call.join().expect("page call panicked")).collect()
+    })
+}
+
+/// Rewrites the page of every feature whose parts' plain sections changed. One small call each, from
+/// text only; a failure leaves that page for the next run. The features of an area whose grouping
+/// failed wait with it: they may not be its features once it succeeds.
+fn write_features(state: &mut State, config: &Config, llm: &dyn Llm, progress: Progress) -> Result<()> {
+    let output = config.output.clone();
+    let ungrouped = state.areas_needing_grouping();
+    // (feature, its name, the call, what the page is written from)
+    let mut jobs: Vec<(String, String, LlmRequest, String)> = Vec::new();
+
+    for id in state.features_needing_write() {
+        let feature = &state.features[&id];
+
+        if ungrouped.contains(&feature.area) {
+            continue;
+        }
+
+        let request = LlmRequest {
+            task: Task::FeaturePage,
+            key: id.clone(),
+            model: config.models.writer.clone(),
+            effort: Effort::Low,
+            system: features::PAGE_SYSTEM.into(),
+            prompt: features::page_prompt(&feature.name, &state.feature_members(&id)),
+            schema: features::page_schema(),
+            max_tokens: FEATURE_PAGE_TOKENS,
+        };
+        let hash = state.feature_input_hash(&id);
+
+        jobs.push((id.clone(), feature.name.clone(), request, hash));
+    }
+
+    for batch in jobs.chunks(config.workers.max(1)) {
+        set_step(state, STEP_AREA_PAGES, None);
+        state.run.phase = match batch {
+            [(_, name, ..)] => format!("writing feature: {name}"),
+            _ => format!("writing {} feature pages", batch.len()),
+        };
+        save(&output, state)?;
+
+        let responses = call_side_by_side(llm, &batch.iter().map(|(_, _, request, _)| request).collect::<Vec<_>>());
+
+        for ((id, name, _, hash), response) in batch.iter().zip(responses) {
+            let result = response.map_err(|e| e.to_string()).and_then(|response| {
+                cost::record_usage(state, &config.models.writer, &response.usage);
+                features::parse_page(response.value)
+            });
+            let feature = state.features.get_mut(id).expect("feature listed above");
+
+            match result {
+                Ok(page) => {
+                    feature.what_it_is = Some(clean_model_text(&page.what_it_is));
+                    feature.how_it_works = Some(clean_model_text(&page.how_it_works));
+                    feature.worth_knowing = page.worth_knowing.iter().map(|rule| clean_model_text(rule)).collect();
+                    feature.written_from = Some(hash.clone());
+                    feature.doc = DocStatus::Written;
+                    state.overview_stale = true;
+                    progress(&format!("✓ feature {name}"));
+                }
+                Err(error) => {
+                    feature.doc = DocStatus::Failed;
+                    warn!(feature = %id, %error, "feature page failed");
+                    progress(&format!("✗ feature {name}: {error}"));
+                }
+            }
+
+            store::write_feature(&output, id, &render_feature(state, id))?;
+        }
+    }
+
+    Ok(())
+}
+
+/// Rewrites the page of every area whose features or entries' plain sections changed. One small call
+/// each, from text only; a failure leaves that page for the next run, and so does a failed grouping.
 fn write_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Progress) -> Result<()> {
     let output = config.output.clone();
-    // (area, its name, the call, what the page is written from, its groups)
-    let mut jobs: Vec<(String, String, LlmRequest, String, Vec<String>)> = Vec::new();
+    let ungrouped = state.areas_needing_grouping();
+    // (area, its name, the call, what the page is written from)
+    let mut jobs: Vec<(String, String, LlmRequest, String)> = Vec::new();
 
     for slug in state.areas_needing_write() {
         let name = state.areas[&slug].name.clone();
-        let members = state.area_members(&slug);
 
-        if members.iter().all(|e| e.what_it_does.is_none()) {
+        if ungrouped.contains(&slug) || state.area_members(&slug).iter().all(|e| e.what_it_does.is_none()) {
             continue;
         }
 
@@ -564,17 +818,15 @@ fn write_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Prog
             model: config.models.writer.clone(),
             effort: Effort::Low,
             system: area::SYSTEM.into(),
-            prompt: area::prompt(&name, &members),
+            prompt: area::prompt(state, &slug),
             schema: area::schema(),
-            max_tokens: 4000,
+            max_tokens: AREA_PAGE_TOKENS,
         };
         let hash = state.area_input_hash(&slug);
-        let groups: Vec<String> = members.iter().filter_map(|e| e.group.clone()).collect();
 
-        jobs.push((slug, name, request, hash, groups));
+        jobs.push((slug, name, request, hash));
     }
 
-    // The pages do not depend on each other, so they are asked for side by side and applied in order.
     for batch in jobs.chunks(config.workers.max(1)) {
         set_step(state, STEP_AREA_PAGES, None);
         state.run.phase = match batch {
@@ -583,23 +835,20 @@ fn write_areas(state: &mut State, config: &Config, llm: &dyn Llm, progress: Prog
         };
         save(&output, state)?;
 
-        let responses: Vec<_> = std::thread::scope(|scope| {
-            let calls: Vec<_> = batch.iter().map(|(_, _, request, ..)| scope.spawn(move || llm.call(request))).collect();
+        let responses = call_side_by_side(llm, &batch.iter().map(|(_, _, request, _)| request).collect::<Vec<_>>());
 
-            calls.into_iter().map(|call| call.join().expect("area call panicked")).collect()
-        });
-
-        for ((slug, name, _, hash, groups), response) in batch.iter().zip(responses) {
+        for ((slug, name, _, hash), response) in batch.iter().zip(responses) {
             let result = response.map_err(|e| e.to_string()).and_then(|response| {
                 cost::record_usage(state, &config.models.writer, &response.usage);
-                area::parse(response.value, &groups.iter().map(String::as_str).collect::<Vec<_>>())
+                area::parse(response.value)
             });
             let area = state.areas.get_mut(slug).expect("area listed above");
 
             match result {
-                Ok((summary, groups)) => {
+                Ok(summary) => {
                     area.summary = Some(clean_model_text(&summary));
-                    area.groups = groups.into_iter().map(|(name, text)| (name, clean_model_text(&text))).collect();
+                    // The page lists features now; paragraphs written per group describe none of them.
+                    area.groups.clear();
                     area.written_from = Some(hash.clone());
                     area.doc = DocStatus::Written;
                     state.overview_stale = true;
@@ -672,6 +921,17 @@ mod tests {
 
     fn judge(attempt: usize, doc: WriterOutput) -> DocVerdict {
         judge_doc(attempt, doc, &names(&["sendDue"]), &names(&["sendDue", "exportCsv"]))
+    }
+
+    #[test]
+    fn an_entry_keeps_its_feature_while_it_stays_in_its_area() {
+        let mut entry = Entry { area: Some("Bookings".into()), group: Some("Waitlist".into()), ..Entry::default() };
+
+        place_in_area(&mut entry, "bookings".into());
+        assert_eq!((entry.area.as_deref(), entry.group.as_deref()), (Some("bookings"), Some("Waitlist")));
+
+        place_in_area(&mut entry, "Billing".into());
+        assert_eq!((entry.area.as_deref(), entry.group.as_deref()), (Some("Billing"), None), "a feature does not follow a part to another area");
     }
 
     #[test]

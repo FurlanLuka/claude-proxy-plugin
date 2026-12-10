@@ -801,12 +801,14 @@ mod tests {
     fn two_entries_the_checker_is_sure_are_one_become_one_and_the_other_is_reported_gone() {
         let mut state = state();
         state.links.push(Link { from: "orders".into(), to: "billing".into(), reason: "same route /pay".into() });
+        state.entries.get_mut("billing").unwrap().looked = true;
         let report = look(&state, Some(&by_name(0.1, 0.9)), None, 1);
 
         assert_eq!(report.merges, vec![Merge { into: "billing".into(), other: "orders".into(), probability: 0.9 }]);
         assert_eq!(apply(&mut state, &report), vec![("orders".to_string(), EntryKind::Feature)]);
 
         assert_eq!(state.entries.keys().collect::<Vec<_>>(), vec!["billing"]);
+        assert!(state.entries["billing"].looked, "the entry that stays keeps what it knew of itself");
         assert!(state.units.values().all(|u| u.entry.as_deref() == Some("billing")));
         assert!(state.links.is_empty(), "a link from an entry to itself says nothing");
     }

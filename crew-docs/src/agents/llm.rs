@@ -10,6 +10,9 @@ pub enum Task {
     Overview,
     Area,
     Taxonomy,
+    /// Grouping one area's entries into features.
+    Features,
+    FeaturePage,
     Reconcile,
 }
 
@@ -23,6 +26,8 @@ impl Task {
             Self::Overview => "overview",
             Self::Area => "area",
             Self::Taxonomy => "taxonomy",
+            Self::Features => "features",
+            Self::FeaturePage => "feature_page",
             Self::Reconcile => "reconcile",
         }
     }

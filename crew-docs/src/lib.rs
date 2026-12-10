@@ -32,6 +32,7 @@ pub mod agents {
     pub mod area;
     pub mod checker;
     pub mod client;
+    pub mod features;
     pub mod lead;
     pub mod llm;
     pub mod overview;

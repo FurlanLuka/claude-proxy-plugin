@@ -2,7 +2,7 @@
 //! It answers every task deterministically from the prompt alone, records each call, and can be told
 //! to fail specific calls.
 
-use std::collections::{BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::sync::Mutex;
 
 use serde_json::{json, Value};
@@ -22,7 +22,8 @@ pub struct Call {
 #[derive(Debug, Clone)]
 pub enum Failure {
     Error(LlmError),
-    /// A well-formed answer with the wrong content (for writers: names a function nobody owns).
+    /// A well-formed answer with the wrong content (for writers: names a function nobody owns; for a
+    /// feature grouping: places a part the area does not have).
     BadAnswer,
     /// A good writer answer that also names this real function, owned by some other entry.
     NamesOtherCode(String),
@@ -112,13 +113,36 @@ fn answer(request: &LlmRequest) -> Value {
         }),
         Task::Taxonomy => {
             let slugs: Vec<Value> = prompt_lines(&request.prompt, "- slug: ")
-                .map(|slug| json!({ "slug": slug, "area": "Core", "group": "" }))
+                .map(|slug| json!({ "slug": slug, "area": "Core" }))
                 .collect();
             json!({ "assignments": slugs })
         }
+        Task::Features => features(&request.prompt),
+        Task::FeaturePage => json!({
+            "what_it_is": format!("{} is one thing people do with the product.", ScriptedLlm::marker(&request.key)),
+            "how_it_works": "Someone opens it and follows it to the end.",
+            "worth_knowing": ["Everyone can use it."]
+        }),
         Task::Reconcile => json!({ "merges": [], "renames": [] }),
-        Task::Area => json!({ "summary": format!("{} groups related features.", ScriptedLlm::marker(&request.key)), "groups": [] }),
+        Task::Area => json!({ "summary": format!("{} groups related features.", ScriptedLlm::marker(&request.key)) }),
     }
+}
+
+/// One feature per first word of a part's name, so parts that start alike share a feature. Words
+/// that would land on the same page ("POST", "post") are one feature.
+fn features(prompt: &str) -> Value {
+    let mut by_word: BTreeMap<String, (String, Vec<String>)> = BTreeMap::new();
+
+    for line in prompt.lines().filter_map(|l| l.strip_prefix("- id: ")) {
+        let (id, rest) = line.split_once(" | ").unwrap_or((line, ""));
+        let word = rest.split_whitespace().next().unwrap_or(id);
+        let (_, parts) = by_word.entry(crate::util::slugify(word)).or_insert_with(|| (word.to_string(), Vec::new()));
+
+        parts.push(id.to_string());
+    }
+
+    let features: Vec<Value> = by_word.into_values().map(|(name, parts)| json!({ "name": name, "parts": parts })).collect();
+    json!({ "features": features })
 }
 
 /// The value after `prefix` on each prompt line that starts with it, up to the first " |".
@@ -137,6 +161,8 @@ fn bad_answer(request: &LlmRequest) -> Value {
             "functions_mentioned": ["inventedFunction"]
         }),
         Task::Lead => json!({ "entries": [], "file_moves": [], "unassigned": [] }),
+        // Places a part nobody has and none of the real ones.
+        Task::Features => json!({ "features": [{ "name": "Everything", "parts": ["invented-part"] }] }),
         _ => json!({}),
     }
 }

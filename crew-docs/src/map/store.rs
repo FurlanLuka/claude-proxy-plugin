@@ -164,6 +164,44 @@ pub fn delete_area(output: &Path, slug: &str) -> Result<()> {
     Ok(())
 }
 
+/// Where a feature's page lives: in a folder named after its area, beside the area's own page. Both
+/// halves of the id get the same slug check as entry docs.
+pub fn feature_path(output: &Path, id: &str) -> Result<PathBuf> {
+    match id.split_once('/') {
+        Some((area, feature)) if [area, feature].iter().all(|slug| !slug.is_empty() && slugify(slug) == *slug) => {
+            Ok(output.join(AREAS_FOLDER).join(area).join(format!("{feature}.md")))
+        }
+        _ => bail!("refusing unsafe feature id {id:?}"),
+    }
+}
+
+pub fn write_feature(output: &Path, id: &str, content: &str) -> Result<bool> {
+    let path = feature_path(output, id)?;
+
+    if std::fs::read_to_string(&path).ok().as_deref() == Some(content) {
+        return Ok(false);
+    }
+
+    write_atomic(&path, content.as_bytes())?;
+    Ok(true)
+}
+
+/// Removes a feature's page, and its area's folder once the last page in it is gone.
+pub fn delete_feature(output: &Path, id: &str) -> Result<()> {
+    let path = feature_path(output, id)?;
+
+    if path.exists() {
+        std::fs::remove_file(&path).with_context(|| format!("removing {}", path.display()))?;
+    }
+
+    if let Some(folder) = path.parent() {
+        // Fails while other pages are in it, which is when it should stay.
+        let _ = std::fs::remove_dir(folder);
+    }
+
+    Ok(())
+}
+
 pub fn write_overview(output: &Path, content: &str) -> Result<()> {
     write_atomic(&output.join(OVERVIEW_FILE), content.as_bytes())
 }
@@ -202,6 +240,27 @@ mod tests {
         assert!(write_area(dir.path(), "b2b", "x").unwrap());
         delete_area(dir.path(), "b2b").unwrap();
         assert!(!dir.path().join("areas/b2b.md").exists());
+    }
+
+    #[test]
+    fn feature_pages_live_in_their_areas_folder_and_take_it_with_them() {
+        let dir = tempfile::tempdir().unwrap();
+
+        for id in ["bookings", "bookings/", "/waitlist", "../x/waitlist", "bookings/../x", "bookings/a/b", "Bookings/waitlist"] {
+            assert!(feature_path(dir.path(), id).is_err(), "{id}");
+        }
+
+        assert!(write_feature(dir.path(), "bookings/waitlist", "x").unwrap());
+        assert!(!write_feature(dir.path(), "bookings/waitlist", "x").unwrap());
+        assert!(write_feature(dir.path(), "bookings/table-booking", "y").unwrap());
+        assert!(dir.path().join("areas/bookings/waitlist.md").exists());
+
+        delete_feature(dir.path(), "bookings/waitlist").unwrap();
+        assert!(dir.path().join("areas/bookings/table-booking.md").exists(), "the folder stays while a page is in it");
+
+        delete_feature(dir.path(), "bookings/table-booking").unwrap();
+        delete_feature(dir.path(), "bookings/table-booking").unwrap();
+        assert!(!dir.path().join("areas/bookings").exists());
     }
 
     #[test]

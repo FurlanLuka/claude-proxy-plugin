@@ -1,4 +1,4 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
 use serde::{Deserialize, Serialize};
@@ -12,7 +12,9 @@ pub const STATE_VERSION: u32 = 1;
 /// maps rewrite their docs in the new shape (the cost check asks first).
 pub const DOC_FORMAT: u32 = 3;
 /// The shape of an area page's summary. Raising it rewrites every area page on the next scan.
-pub const AREA_FORMAT: u32 = 2;
+pub const AREA_FORMAT: u32 = 3;
+/// The shape of a feature page. Raising it rewrites every feature page on the next scan.
+pub const FEATURE_FORMAT: u32 = 1;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, PartialOrd, Ord)]
 #[serde(rename_all = "lowercase")]
@@ -72,6 +74,33 @@ pub struct State {
     /// Hash of the entry list the areas were last assigned for; a different list means assign again.
     #[serde(default)]
     pub taxonomy_from: Option<String>,
+    /// Product features between the areas and the entries, keyed `<area slug>/<feature slug>`, so a
+    /// feature never shares an id with an entry or with a same-named feature of another area.
+    #[serde(default)]
+    pub features: BTreeMap<String, Feature>,
+}
+
+/// A product feature ("Table booking"): what a product person would name inside an area. Its parts
+/// are the entries whose `group` carries its name, and its page is written from their plain sections.
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Feature {
+    pub id: String,
+    pub name: String,
+    /// The slug of the area it belongs to.
+    pub area: String,
+    pub what_it_is: Option<String>,
+    pub how_it_works: Option<String>,
+    /// The rules a user or customer would notice, one per bullet.
+    pub worth_knowing: Vec<String>,
+    /// Hash of the part text the page was written from; a different hash means rewrite it.
+    pub written_from: Option<String>,
+    pub doc: DocStatus,
+}
+
+/// The id of the feature called `name` in an area.
+pub fn feature_id(area_slug: &str, name: &str) -> String {
+    format!("{area_slug}/{}", slugify(name))
 }
 
 /// A product area ("B2B platform", "Subscriptions & billing"): the top level a product person starts
@@ -81,13 +110,18 @@ pub struct Area {
     pub slug: String,
     pub name: String,
     pub summary: Option<String>,
-    /// A short paragraph per group inside the area, by group name.
+    /// A paragraph per group, as area pages carried before they listed features. Emptied when the
+    /// page is next written.
     #[serde(default)]
     pub groups: BTreeMap<String, String>,
     /// Hash of the entry text the summary was written from; a different hash means rewrite it.
     pub written_from: Option<String>,
     #[serde(default)]
     pub doc: DocStatus,
+    /// Hash of the entries the area's features were grouped from; a different hash means group them
+    /// again. `None` until a grouping succeeds, and until then the area has no features.
+    #[serde(default)]
+    pub grouped_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
@@ -128,10 +162,11 @@ pub struct Entry {
     #[serde(default)]
     pub format: u32,
     pub how_it_works: Option<String>,
-    /// The product line it belongs to ("B2B / Organizations"), and optionally a finer group inside it
-    /// ("Guest management"). Assigned from the written docs, not from code.
+    /// The product line it belongs to ("B2B / Organizations"). Assigned from the written docs, not
+    /// from code.
     #[serde(default)]
     pub area: Option<String>,
+    /// The name of the feature it is a part of ("Guest management"), once its area has been grouped.
     #[serde(default)]
     pub group: Option<String>,
     pub doc: DocStatus,
@@ -154,6 +189,9 @@ pub struct Entry {
     /// The commit of each of its repos when its prose was last written ("api@1a2b3c4d5e6f").
     #[serde(default)]
     pub written_at: Vec<String>,
+    /// The second look has been taken at its boundaries; it is taken once, before the first doc.
+    #[serde(default)]
+    pub looked: bool,
 }
 
 /// The calls from one entry into another.
@@ -277,7 +315,8 @@ pub struct RunSource {
 }
 
 /// The steps of a run, in order (the sync page names them): read the code, draw boundaries, write
-/// docs, sort into areas, write area pages, write the overview. A run may skip one with nothing to do.
+/// docs, sort into areas and features, write feature and area pages, write the overview. A run may
+/// skip one with nothing to do.
 pub const STEP_READ: u8 = 0;
 pub const STEP_BOUNDARIES: u8 = 1;
 pub const STEP_DOCS: u8 = 2;
@@ -395,23 +434,135 @@ impl State {
         removed
     }
 
-    /// Fingerprint of what an area's page is written from: its entries' names and plain sections.
-    pub fn area_input_hash(&self, area_slug: &str) -> String {
-        let mut text = format!("format {AREA_FORMAT}\n");
+    /// The feature an entry is a part of. `None` while its area has not been grouped.
+    pub fn feature_of(&self, entry: &Entry) -> Option<&Feature> {
+        let (area, group) = (entry.area.as_ref()?, entry.group.as_ref()?);
+
+        self.features.get(&feature_id(&slugify(area), group))
+    }
+
+    /// The features of one area, in id order.
+    pub fn area_features(&self, area_slug: &str) -> Vec<&Feature> {
+        self.features.values().filter(|f| f.area == area_slug).collect()
+    }
+
+    /// The parts of one feature, in name order.
+    pub fn feature_members(&self, id: &str) -> Vec<&Entry> {
+        let mut members: Vec<&Entry> = self.entries.values().filter(|e| self.feature_of(e).is_some_and(|f| f.id == id)).collect();
+        members.sort_by(|a, b| a.name.cmp(&b.name));
+        members
+    }
+
+    /// Makes `features` match the feature names entries carry in areas that have been grouped: adds
+    /// new ones, renames, and removes those no entry is a part of any more. An area never grouped has
+    /// none, whatever its entries carry. Run after [`Self::sync_areas`]. Returns the removed ids so
+    /// their pages can be deleted.
+    pub fn sync_features(&mut self) -> Vec<String> {
+        let mut wanted: BTreeMap<String, (String, String)> = BTreeMap::new();
+
+        for entry in self.entries.values() {
+            let (Some(area), Some(group)) = (&entry.area, &entry.group) else { continue };
+            let area = slugify(area);
+
+            if self.areas.get(&area).is_some_and(|a| a.grouped_from.is_some()) {
+                wanted.entry(feature_id(&area, group)).or_insert_with(|| (area, group.clone()));
+            }
+        }
+
+        let removed: Vec<String> = self.features.keys().filter(|id| !wanted.contains_key(*id)).cloned().collect();
+
+        for id in &removed {
+            self.features.remove(id);
+        }
+
+        for (id, (area, name)) in wanted {
+            let feature = self.features.entry(id.clone()).or_insert_with(|| Feature { id, ..Feature::default() });
+            feature.area = area;
+            feature.name = name;
+        }
+
+        removed
+    }
+
+    /// Fingerprint of what an area's features are grouped from: which entries it holds, their names
+    /// and kinds, and whether each has prose to group by.
+    pub fn grouping_input_hash(&self, area_slug: &str) -> String {
+        let mut text = String::new();
 
         for entry in self.area_members(area_slug) {
+            let _ = writeln!(text, "{}\t{}\t{:?}\t{}", entry.slug, entry.name, entry.kind(), entry.what_it_does.is_some());
+        }
+
+        fnv1a_hex(text.as_bytes())
+    }
+
+    /// Areas whose entries changed since their features were grouped, or were never grouped. An area
+    /// with no prose at all waits: there is nothing to group it by yet.
+    pub fn areas_needing_grouping(&self) -> Vec<String> {
+        self.areas
+            .values()
+            .filter(|a| a.grouped_from.as_deref() != Some(self.grouping_input_hash(&a.slug).as_str()))
+            .filter(|a| self.area_members(&a.slug).iter().any(|e| e.what_it_does.is_some()))
+            .map(|a| a.slug.clone())
+            .collect()
+    }
+
+    /// Fingerprint of what a feature's page is written from: its name and its parts' plain sections.
+    pub fn feature_input_hash(&self, id: &str) -> String {
+        let mut text = format!("format {FEATURE_FORMAT}\n{}\n", self.features.get(id).map(|f| f.name.as_str()).unwrap_or(""));
+
+        for entry in self.feature_members(id) {
             text.push_str(&entry.name);
-            text.push('\t');
-            text.push_str(entry.group.as_deref().unwrap_or(""));
             text.push('\n');
             text.push_str(entry.what_it_does.as_deref().unwrap_or(""));
             text.push('\n');
-
             text.push_str(entry.walkthrough.as_deref().unwrap_or(""));
             text.push('\n');
         }
 
         fnv1a_hex(text.as_bytes())
+    }
+
+    /// Features whose page is missing or was written from different part text. A feature none of
+    /// whose parts has prose waits for them.
+    pub fn features_needing_write(&self) -> Vec<String> {
+        self.features
+            .values()
+            .filter(|f| f.doc != DocStatus::Written || f.written_from.as_deref() != Some(self.feature_input_hash(&f.id).as_str()))
+            .filter(|f| self.feature_members(&f.id).iter().any(|e| e.what_it_does.is_some()))
+            .map(|f| f.id.clone())
+            .collect()
+    }
+
+    /// Fingerprint of what an area's page is written from: its features with what each is, and its
+    /// entries with the feature each is a part of and what each does.
+    pub fn area_input_hash(&self, area_slug: &str) -> String {
+        let mut text = format!("format {AREA_FORMAT}\n");
+
+        for feature in self.area_features(area_slug) {
+            text.push_str(&feature.name);
+            text.push('\t');
+            text.push_str(feature.what_it_is.as_deref().unwrap_or(""));
+            text.push('\n');
+        }
+
+        for entry in self.area_members(area_slug) {
+            text.push_str(&entry.name);
+            text.push('\t');
+            text.push_str(self.feature_of(entry).map(|f| f.name.as_str()).unwrap_or(""));
+            text.push('\n');
+            text.push_str(entry.what_it_does.as_deref().unwrap_or(""));
+            text.push('\n');
+        }
+
+        fnv1a_hex(text.as_bytes())
+    }
+
+    /// The entries the second look is taken at: settled, not looked at yet, and with no prose a
+    /// reader may already rely on. An entry stays in it across runs until the look has run, so a run
+    /// stopped between drawing boundaries and the look does not skip it.
+    pub fn second_look_scope(&self) -> BTreeSet<String> {
+        self.settled_entries().filter(|e| !e.looked && e.what_it_does.is_none()).map(|e| e.slug.clone()).collect()
     }
 
     /// Fingerprint of what area assignment depends on: which entries exist, their names and kinds.
@@ -493,13 +644,19 @@ impl State {
             || self.has_unwritten_tail()
     }
 
-    /// The writing that follows the docs: sorting entries into areas, area pages and the overview.
+    /// The writing that follows the docs: sorting entries into areas and features, feature and area
+    /// pages, and the overview. A grouping or a page that failed counts, so the next run tries again.
     pub fn has_unwritten_tail(&self) -> bool {
         if self.entries.is_empty() {
             return false;
         }
 
-        self.needs_taxonomy() || !self.areas_needing_write().is_empty() || self.overview_stale || self.overview.is_none()
+        self.needs_taxonomy()
+            || !self.areas_needing_grouping().is_empty()
+            || !self.features_needing_write().is_empty()
+            || !self.areas_needing_write().is_empty()
+            || self.overview_stale
+            || self.overview.is_none()
     }
 }
 
@@ -566,7 +723,8 @@ mod tests {
         assert!(state.needs_write("a"));
     }
 
-    /// One written entry in one written area, with taxonomy and overview current: nothing to do.
+    /// One written entry, the one part of a written feature in a written area, with taxonomy and
+    /// overview current: nothing to do.
     fn settled() -> State {
         let mut state = State::new();
         state.sources.push(SourceState { name: "s".into(), branch: "main".into(), last_commit: None, scope: None, lead_pending: false });
@@ -578,12 +736,21 @@ mod tests {
                 doc: DocStatus::Written,
                 format: DOC_FORMAT,
                 area: Some("Tasks".into()),
+                group: Some("Creating tasks".into()),
                 what_it_does: Some("Does a.".into()),
+                looked: true,
                 ..Entry::default()
             },
         );
         state.units.insert("u".into(), unit("u", Some("a"), "1", Some("1")));
         state.sync_areas();
+        state.areas.get_mut("tasks").unwrap().grouped_from = Some(state.grouping_input_hash("tasks"));
+        state.sync_features();
+        let hash = state.feature_input_hash("tasks/creating-tasks");
+        let feature = state.features.get_mut("tasks/creating-tasks").unwrap();
+        feature.what_it_is = Some("Creating tasks is how work gets on the list.".into());
+        feature.doc = DocStatus::Written;
+        feature.written_from = Some(hash);
         let hash = state.area_input_hash("tasks");
         let area = state.areas.get_mut("tasks").unwrap();
         area.doc = DocStatus::Written;
@@ -602,7 +769,7 @@ mod tests {
     #[test]
     fn each_kind_of_leftover_counts_as_unwritten_work() {
         type Change = fn(&mut State);
-        let changes: [(&str, Change); 7] = [
+        let changes: [(&str, Change); 11] = [
             ("failed doc", |s| s.entries.get_mut("a").unwrap().doc = DocStatus::Failed),
             ("changed code", |s| s.units.get_mut("u").unwrap().fingerprint = "2".into()),
             ("draft boundaries", |s| s.sources[0].lead_pending = true),
@@ -610,6 +777,10 @@ mod tests {
             ("no overview", |s| s.overview = None),
             ("area page behind", |s| s.areas.get_mut("tasks").unwrap().written_from = None),
             ("entries changed since sorting", |s| s.taxonomy_from = Some("old".into())),
+            ("grouping failed and left no hash", |s| s.areas.get_mut("tasks").unwrap().grouped_from = None),
+            ("grouping made from other entries", |s| s.areas.get_mut("tasks").unwrap().grouped_from = Some("old".into())),
+            ("feature page failed", |s| s.features.get_mut("tasks/creating-tasks").unwrap().doc = DocStatus::Failed),
+            ("feature page behind its parts", |s| s.entries.get_mut("a").unwrap().walkthrough = Some("New steps.".into())),
         ];
 
         for (what, change) in changes {
@@ -618,6 +789,157 @@ mod tests {
 
             assert!(state.has_unwritten_work(), "{what}");
         }
+    }
+
+    fn part(slug: &str, area: &str, group: Option<&str>) -> Entry {
+        Entry {
+            slug: slug.into(),
+            name: slug.to_uppercase(),
+            area: Some(area.into()),
+            group: group.map(Into::into),
+            what_it_does: Some(format!("Does {slug}.")),
+            ..Entry::default()
+        }
+    }
+
+    /// Two areas, grouped: Bookings holds "Table booking" (two parts) and "Waitlist", Billing "Invoices".
+    fn grouped() -> State {
+        let mut state = State::new();
+
+        for entry in [
+            part("slots", "Bookings", Some("Table booking")),
+            part("confirm", "Bookings", Some("Table booking")),
+            part("queue", "Bookings", Some("Waitlist")),
+            part("invoice", "Billing", Some("Invoices")),
+        ] {
+            state.entries.insert(entry.slug.clone(), entry);
+        }
+
+        state.sync_areas();
+
+        for slug in ["bookings", "billing"] {
+            state.areas.get_mut(slug).unwrap().grouped_from = Some(state.grouping_input_hash(slug));
+        }
+
+        state.sync_features();
+        state
+    }
+
+    #[test]
+    fn features_follow_the_names_parts_carry_and_keep_their_pages() {
+        let mut state = grouped();
+        let ids = |s: &State| s.features.keys().cloned().collect::<Vec<_>>();
+
+        assert_eq!(ids(&state), vec!["billing/invoices", "bookings/table-booking", "bookings/waitlist"]);
+        assert_eq!(state.features["bookings/table-booking"].area, "bookings");
+        assert_eq!(state.feature_members("bookings/table-booking").iter().map(|e| e.slug.as_str()).collect::<Vec<_>>(), vec!["confirm", "slots"]);
+        assert_eq!(state.feature_of(&state.entries["queue"]).unwrap().name, "Waitlist");
+
+        state.features.get_mut("bookings/table-booking").unwrap().what_it_is = Some("Kept.".into());
+        state.entries.get_mut("queue").unwrap().group = Some("Table booking".into());
+        state.entries.get_mut("invoice").unwrap().area = Some("Bookings".into());
+        state.sync_areas();
+
+        // A feature that lost its last part goes, and so does one whose part moved to another area.
+        assert_eq!(state.sync_features(), vec!["billing/invoices", "bookings/waitlist"]);
+        assert_eq!(ids(&state), vec!["bookings/invoices", "bookings/table-booking"]);
+        assert_eq!(state.features["bookings/table-booking"].what_it_is.as_deref(), Some("Kept."));
+    }
+
+    #[test]
+    fn an_area_never_grouped_has_no_features_whatever_its_entries_carry() {
+        let mut state = grouped();
+        state.areas.get_mut("billing").unwrap().grouped_from = None;
+
+        assert_eq!(state.sync_features(), vec!["billing/invoices"]);
+        assert!(state.feature_of(&state.entries["invoice"]).is_none());
+        assert_eq!(state.areas_needing_grouping(), vec!["billing"]);
+    }
+
+    #[test]
+    fn a_grouping_is_stale_when_the_areas_parts_change_and_only_then() {
+        type Change = fn(&mut State);
+        let stale: [(&str, Change); 4] = [
+            ("a part joined", |s| {
+                s.entries.insert("walk-in".into(), part("walk-in", "Bookings", None));
+            }),
+            ("a part left", |s| {
+                s.entries.remove("queue");
+            }),
+            ("a part was renamed", |s| s.entries.get_mut("queue").unwrap().name = "Queue for a table".into()),
+            ("a part lost its prose", |s| s.entries.get_mut("queue").unwrap().what_it_does = None),
+        ];
+
+        for (what, change) in stale {
+            let mut state = grouped();
+            change(&mut state);
+
+            assert_eq!(state.areas_needing_grouping(), vec!["bookings"], "{what}");
+        }
+
+        let mut state = grouped();
+        state.entries.get_mut("queue").unwrap().what_it_does = Some("Other words.".into());
+        state.entries.get_mut("queue").unwrap().group = Some("Table booking".into());
+
+        assert!(state.areas_needing_grouping().is_empty(), "prose and feature names are not what a grouping is made from");
+
+        for entry in state.entries.values_mut() {
+            entry.what_it_does = None;
+        }
+        state.areas.get_mut("billing").unwrap().grouped_from = None;
+
+        assert!(state.areas_needing_grouping().is_empty(), "nothing to group by yet");
+    }
+
+    #[test]
+    fn a_feature_page_is_stale_when_its_own_parts_text_changes() {
+        let mut state = grouped();
+
+        for id in state.features.keys().cloned().collect::<Vec<_>>() {
+            let hash = state.feature_input_hash(&id);
+            let feature = state.features.get_mut(&id).unwrap();
+            feature.doc = DocStatus::Written;
+            feature.written_from = Some(hash);
+        }
+
+        assert!(state.features_needing_write().is_empty());
+
+        let area = state.area_input_hash("bookings");
+        let other_area = state.area_input_hash("billing");
+        state.entries.get_mut("slots").unwrap().what_it_does = Some("Shows the free times.".into());
+
+        assert_eq!(state.features_needing_write(), vec!["bookings/table-booking"]);
+        assert_ne!(state.area_input_hash("bookings"), area);
+        assert_eq!(state.area_input_hash("billing"), other_area);
+
+        state.features.get_mut("bookings/waitlist").unwrap().what_it_is = Some("Waitlist is the queue.".into());
+        assert_ne!(state.area_input_hash("bookings"), area, "an area page quotes what each feature is");
+    }
+
+    #[test]
+    fn the_second_look_is_owed_to_settled_entries_not_looked_at_and_not_written() {
+        let mut state = State::new();
+        let entry = |slug: &str| Entry { slug: slug.into(), ..Entry::default() };
+
+        state.entries.insert("placed".into(), entry("placed"));
+        state.entries.insert("looked".into(), Entry { looked: true, ..entry("looked") });
+        state.entries.insert("draft".into(), Entry { provisional: true, ..entry("draft") });
+        // From a map made before the look was recorded: its doc stands.
+        state.entries.insert("written".into(), Entry { what_it_does: Some("Does it.".into()), ..entry("written") });
+
+        assert_eq!(state.second_look_scope(), ["placed".to_string()].into());
+    }
+
+    #[test]
+    fn a_map_saved_before_features_loads_with_none() {
+        let area: Area = serde_json::from_str(r#"{"slug": "core", "name": "Core", "summary": null, "written_from": null}"#).unwrap();
+        let entry: Entry = serde_json::from_str(
+            r#"{"slug": "a", "name": "A", "kind": null, "sources": [], "what_it_does": null, "how_it_works": null, "doc": "pending", "error": null, "entry_points": [], "uses": [], "used_by": [], "flags": [], "test_files": [], "last_changed": null, "deprecated": []}"#,
+        )
+        .unwrap();
+
+        assert_eq!(area.grouped_from, None);
+        assert!(!entry.looked);
     }
 
     #[test]

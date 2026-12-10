@@ -28,6 +28,15 @@ const TAXONOMY_INPUT_PER_ENTRY: f64 = 400.0;
 const TAXONOMY_OUTPUT_PER_ENTRY: f64 = 80.0;
 const AREA_INPUT_TOKENS: f64 = 6_000.0;
 const AREA_OUTPUT_TOKENS: f64 = 1_500.0;
+/// Grouping one area into features reads a line per entry and answers a name per feature with its
+/// entries: about six cents an area on the lead model.
+const GROUPING_INPUT_TOKENS: f64 = 6_000.0;
+const GROUPING_OUTPUT_TOKENS: f64 = 1_800.0;
+/// A rejected grouping is asked for once more, and the estimate assumes every one is.
+const GROUPING_CALLS_PER_AREA: f64 = 2.0;
+/// A feature page reads its parts' plain sections: about a cent on the writer model.
+const FEATURE_INPUT_TOKENS: f64 = 2_500.0;
+const FEATURE_OUTPUT_TOKENS: f64 = 600.0;
 /// The join step after a source's boundary parts: one call reading every entry the parts created.
 const RECONCILE_INPUT_TOKENS: f64 = 20_000.0;
 const RECONCILE_OUTPUT_TOKENS: f64 = 4_000.0;
@@ -106,10 +115,14 @@ pub fn record_usage(state: &mut State, model: &str, usage: &Usage) {
 }
 
 /// What still has to be written after the docs. `sort_entries` when the `entries` need sorting into
-/// areas again; `areas` pages to write; the overview always.
+/// areas again; `group_areas` areas to group into features; `feature_pages` and `areas` pages to
+/// write; the overview always.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tail {
     pub sort_entries: bool,
     pub entries: usize,
+    pub group_areas: usize,
+    pub feature_pages: usize,
     pub areas: usize,
 }
 
@@ -119,9 +132,11 @@ pub fn tail_cost(models: &Models, tail: &Tail) -> f64 {
         true => dollars(&models.lead, TAXONOMY_BASE_TOKENS + entries * TAXONOMY_INPUT_PER_ENTRY, entries * TAXONOMY_OUTPUT_PER_ENTRY),
         false => 0.0,
     };
-    let pages = tail.areas as f64 * dollars(&models.writer, AREA_INPUT_TOKENS, AREA_OUTPUT_TOKENS);
+    let grouping = tail.group_areas as f64 * GROUPING_CALLS_PER_AREA * dollars(&models.lead, GROUPING_INPUT_TOKENS, GROUPING_OUTPUT_TOKENS);
+    let pages = tail.feature_pages as f64 * dollars(&models.writer, FEATURE_INPUT_TOKENS, FEATURE_OUTPUT_TOKENS)
+        + tail.areas as f64 * dollars(&models.writer, AREA_INPUT_TOKENS, AREA_OUTPUT_TOKENS);
 
-    (taxonomy + pages) * RETRY_FACTOR + overview_cost(models)
+    (taxonomy + pages) * RETRY_FACTOR + grouping + overview_cost(models)
 }
 
 /// A run would spend more than the month has left. Serve tells this apart from a failure: the map is
@@ -324,12 +339,29 @@ mod tests {
     #[test]
     fn tail_cost_prices_only_what_is_left() {
         let models = Models::default();
-        let tail = |sort_entries, entries, areas| tail_cost(&models, &Tail { sort_entries, entries, areas });
+        let tail = |sort_entries, entries, areas| tail_cost(&models, &Tail { sort_entries, entries, areas, ..Tail::default() });
 
         assert!(tail(true, 100, 5) > tail(true, 10, 5));
         assert_eq!(tail(false, 100, 5), tail(false, 10, 5), "entries cost nothing when they need no sorting");
         assert!(tail(false, 10, 6) > tail(false, 10, 5));
         assert_eq!(tail(false, 500, 0), overview_cost(&models));
+    }
+
+    #[test]
+    fn tail_cost_prices_grouping_with_its_retry_and_every_feature_page() {
+        let models = Models::default();
+        let nothing = tail_cost(&models, &Tail::default());
+        let grouping = |group_areas| tail_cost(&models, &Tail { group_areas, ..Tail::default() }) - nothing;
+        let pages = |feature_pages| tail_cost(&models, &Tail { feature_pages, ..Tail::default() }) - nothing;
+        let one_call = dollars(&models.lead, GROUPING_INPUT_TOKENS, GROUPING_OUTPUT_TOKENS);
+
+        assert_eq!(nothing, overview_cost(&models));
+        assert!((grouping(1) - 2.0 * one_call).abs() < 1e-12, "both attempts are counted");
+        assert!((grouping(3) - 3.0 * grouping(1)).abs() < 1e-12);
+        assert!(pages(1) > 0.0 && (pages(10) - 10.0 * pages(1)).abs() < 1e-12);
+        // A whole product's features and areas stay a few dollars, as measured.
+        let upgrade = tail_cost(&models, &Tail { group_areas: 6, feature_pages: 80, areas: 6, ..Tail::default() });
+        assert!((0.5..5.0).contains(&upgrade), "{upgrade}");
     }
 
     #[test]

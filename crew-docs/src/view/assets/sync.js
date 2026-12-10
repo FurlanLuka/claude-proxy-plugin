@@ -19,11 +19,11 @@
     ["Read the code", "Every file parsed into functions"],
     ["Draw boundaries", "Features and systems decided, repo by repo"],
     ["Write docs", "One doc per feature and system"],
-    ["Sort into areas", "Docs grouped by product area"],
-    ["Write area pages", "A summary for each area"],
+    ["Sort into areas and features", "Docs grouped by product area, then into the features of each"],
+    ["Write feature and area pages", "A page for each feature and each area"],
     ["Write overview", "The front page of the map"],
   ];
-  const DOING = ["Reading the code", "Drawing boundaries", "Writing docs", "Sorting into areas", "Writing area pages", "Writing the overview"];
+  const DOING = ["Reading the code", "Drawing boundaries", "Writing docs", "Sorting into areas and features", "Writing feature and area pages", "Writing the overview"];
 
   function ago(ms) {
     const s = Math.max(0, Math.round(ms / 1000));
