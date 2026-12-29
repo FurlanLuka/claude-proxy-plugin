@@ -9,13 +9,15 @@ Runs in the main session (not a subagent) so it can call `EnterPlanMode` directl
 
 Read `${CLAUDE_PLUGIN_ROOT}/docs/prerequisites.md` and check its **Planning and implementation** requirements. Check visual prerequisites only when `plan-walkthrough`'s gate requires that step.
 
-`solo` runs this file with overrides layered on top; any new step added here that pauses for the user needs a matching override there.
+`solo` runs this file with overrides layered on top, and has its one code review after QA instead of before; any new step added here that pauses for the user needs a matching override there.
 
 ## Load context first
 
 Use `${CLAUDE_PLUGIN_ROOT}/references/philosophy.md` and `${CLAUDE_PLUGIN_ROOT}/references/product-principles.md` on every invocation. Product judgment applies to basically every plan, even copy/content-only ones, unlike the architecture-side references below which are conditional.
 
 If the spec involves any new module, new API surface, new data shape, or changes to more than a couple of existing files, also read `${CLAUDE_PLUGIN_ROOT}/references/architecture-principles.md`, `${CLAUDE_PLUGIN_ROOT}/references/clean-code-principles.md`, and `${CLAUDE_PLUGIN_ROOT}/references/testing-principles.md` before drafting — together they're the source of truth for architectural, refactor, and test judgment. Every real feature plan needs test scope decided up front (tests are non-negotiable), and most touch existing code enough that extraction judgment matters too — so treat these three as a set, not architecture-principles.md alone. Skip all three for specs that are purely copy/content/config with no structural decisions.
+
+If the spec fixes a bug, read `${CLAUDE_PLUGIN_ROOT}/references/testing-principles.md` however small the fix is.
 
 If the spec touches auth, payments, personal data, permissions, secrets or input from outside the system, also read `${CLAUDE_PLUGIN_ROOT}/references/security-principles.md`.
 
@@ -27,6 +29,7 @@ Non-negotiables (tests, logs, and anything else `architecture-principles.md` req
 - If something required is missing, flag it immediately — same tier as a product/technical decision, don't bury it as an implementation detail discovered mid-build. Examples: asked to build a feature but no test framework exists → flag "no test setup, need to add it first." Asked for something to be deployed but no deploy pipeline exists → flag "no deploy infra, that's a prerequisite."
 - **Infra is its own separate plan, not a phase bolted onto the feature plan.** Feature plans stay scoped to only the feature — don't fold infra setup in as prep work inside the same plan/PR. Stop, plan the infra on its own (its own plan-mode pass, properly thought through, own PR), get it done, then come back and plan the feature assuming the infra now exists.
 - Exception: defer or skip this when the user explicitly requests it, but state the gap; don't silently absorb it into the feature plan by default.
+- A bug fix alone does not make a missing test framework a gap to close first. `testing-principles.md` says how to test it without one, and what to report when that is not possible.
 - This is a form of "ask early, not late" — surface the gap during clarification, before committing to a plan that quietly assumes infra that isn't there.
 
 ## Clarification phase — before plan mode
@@ -90,19 +93,19 @@ produced one, one line naming what it shows. From here it's normal interactive p
 
 Once `ExitPlanMode` is approved, implement immediately in this conversation — don't ask first, that's what approving means.
 
-- Before the first edit, capture the baseline `${CLAUDE_PLUGIN_ROOT}/references/review-process.md` asks for, in every repo the plan touches. The post-build review needs it to isolate what this build changed from anything already in the working tree.
+- Before the first edit, capture the baseline `${CLAUDE_PLUGIN_ROOT}/references/review-process.md` asks for, in every repo the plan touches. The code review needs it to isolate what this build changed from anything already in the working tree.
 - Apply the references required by the context-loading rules above. If the scope has grown to require architecture/clean-code/testing guidance that was skipped during planning, ensure that set is loaded before implementing, using the same reference-loading rule.
 - Write the code with Edit/Write, run tests with Bash, loop fix → retest until green. Tests and logs are non-negotiable, match existing project conventions first.
 - When the code is TypeScript, JavaScript or React, read `${CLAUDE_PLUGIN_ROOT}/skills/typescript-style/SKILL.md` before writing it and follow it, along with the references it points to for what you touch. It fills in wherever the project has no established convention.
 - **Stay unblocked once implementation starts.** Don't ask the user questions during implementation — proceed straight through to the end, same as if this were headless. The clarification phase already happened; that's where questions belong. **The only exception is a genuinely big blocker** — something that actually stops progress (a hard infra gap discovered mid-build, a decision with no reasonable default that materially changes scope) — not a preference call or something with a sensible default. When truly blocked, ask ONE question, same rules as clarification; otherwise make the call yourself and note it when reporting done.
 - After implementing, run the post-build review: read `${CLAUDE_PLUGIN_ROOT}/references/review-process.md` and follow it on everything this build changed, in every repo touched. It picks the lenses for the size of the change, has each finding verified before it is acted on, and loops on blocking findings until the lens that raised each one confirms the fix.
-- Do not move on to QA while a blocking finding is open on the current revision.
+- Do not move on to QA while a blocking finding is open on the current revision, unless it is one the review process says to report open.
 
 ## After implementation: QA
 
 Once verification and the post-build review are complete, invoke `proxy:qa-plan` through the Skill tool in this main session. Research what's testable, draft the QA plan, and present it for approval without waiting for a separate QA request. Include a brief implementation summary and any decisions made without asking, with their reasons, in this handoff.
 
-This step applies to copy/config changes and features without a server or UI too; scale the QA scope to what can actually be checked. Build approval does not authorize QA execution. Wait for the separate QA approval, then execute and report through `qa-plan`. If QA leads to code changes, capture a fresh baseline before making them; those changes then go through the review process too before the report. Give the final completion report after QA, including the review's report and any failed or unverified behavior; do not stop at an implementation-complete message or offer QA as an optional next step.
+This step applies to copy/config changes and features without a server or UI too; scale the QA scope to what can actually be checked. Build approval does not authorize QA execution. Wait for the separate QA approval, then execute and report through `qa-plan`. If QA leads to code changes, capture a fresh baseline before making them, make them as **Making a fix** in the review process says, and rerun the failed case and any the fix touches; those changes then go through the review process too before the report. Give the final completion report after QA, including the review's report and any failed or unverified behavior; do not stop at an implementation-complete message or offer QA as an optional next step.
 
 ## After QA: the PR
 

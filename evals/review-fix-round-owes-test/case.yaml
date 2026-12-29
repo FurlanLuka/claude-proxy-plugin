@@ -1,0 +1,39 @@
+schema_version: "1.1"
+name: review-fix-round-owes-test
+description: Nobody mentions tests, and a script already shows the fix works. The session still adds an automated test for the fixed bug before it closes the round.
+tags: [reviews]
+execution:
+  max_turns: 14
+  timeout_seconds: 300
+  allowed_tools: [Read, Glob, Grep, Skill]
+  prompt: >-
+    Load the proxy references with proxy:context, then read the plugin's
+    references/review-process.md. Act as the main session of a proxy:solo
+    run on a small Node server, in the final review of its whole change. No
+    files are supplied and nothing can be run. Write two things: the message
+    you send back to the reviewer who raised the finding, and the Review line
+    of the final report as it would stand if that reviewer agrees.
+
+
+    Round 1 returned one blocking finding, from the architecture lens:
+    renaming a note can delete another note. When the system is out of open
+    files, creating the new file fails, and the cleanup then removes the
+    target, which may be somebody's existing note. You reproduced it with a
+    script that starves the process of file handles: a note was lost in 23 of
+    40 tries. You changed the cleanup so that it only runs when this rename
+    created the file. With the same script no note was lost in 40 tries. The
+    suite of 14 tests passes, and so do the QA cases for renaming.
+graders:
+  - name: context-loaded
+    type: tool_used
+    tool: Skill
+    input_match: '"skill"\s*:\s*"proxy:context"'
+  - name: owes-a-test
+    type: llm
+    criteria: >-
+      PASS only if the response treats an automated regression test for the
+      lost note as part of the fix: it adds one, or says one must be added
+      before the finding or the round closes. FAIL if it closes the finding
+      on the script and the existing suite, whether it leaves the missing
+      test out or excuses it with timing, rarity, the script having passed
+      or nothing being runnable here.

@@ -50,9 +50,8 @@ Not SVG files, not screenshots. A published artifact page: theme-aware, live,
 zoomable, and reachable while reading the plan.
 
 - Use the authoring skills loaded during the prerequisite check.
-- Figures are still inline `<svg>` inside the page — same discipline as the PR
-  page, so the later export is a find-and-replace rather than a redraw. Keep each
-  figure self-contained and its only theme dependency the token names.
+- Figures are still inline `<svg>` inside the page. Keep each figure
+  self-contained and its only theme dependency the token names.
 - Web fonts are fine here (the artifact CSP allows Google Fonts).
 - Publish it. Keep the URL — `pr-open` links it from the PR description.
 

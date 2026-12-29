@@ -42,7 +42,7 @@ Each feature owns all its parts — the handler, the business logic, the validat
 ### Progressive Complexity
 
 - **Start flat.** A new feature gets the minimum files needed. Nothing more until something earns its own file.
-- **Extract when it hurts.** When a file passes 300-400 lines or handles clearly distinct sub-domains, split.
+- **Extract when it hurts.** When a file passes about 400 lines or handles clearly distinct sub-domains, split.
 - **Nest submodules for complex domains.** The parent orchestrates. Submodules own their sub-domain. Submodules can call each other when needed but prefer going through the parent for cross-cutting operations.
 
 ### When to Create a New Module vs Extend an Existing One

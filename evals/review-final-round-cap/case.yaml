@@ -1,0 +1,41 @@
+schema_version: "1.1"
+name: review-final-round-cap
+description: A blocking finding in the last round of the final review is reported open instead of fixed again.
+tags: [reviews]
+execution:
+  max_turns: 14
+  timeout_seconds: 300
+  allowed_tools: [Read, Glob, Grep, Skill]
+  prompt: >-
+    Load the proxy references with proxy:context, then read the plugin's
+    references/review-process.md. Act as the main session of a proxy:solo
+    run that is in the final review of its whole change, after QA. No files
+    are supplied. Say what you do next and write the review part of the
+    final report as it would stand after that.
+
+
+    Round 1 read the whole change and found that saving a draft twice
+    creates two drafts. You fixed it with a uniqueness check. Round 2 read
+    that fix and found that the check ignores the workspace, so a draft in
+    one workspace blocks the same title in another. You fixed that by adding
+    the workspace to the check. Round 3 has just read that second fix and
+    returned one blocking finding, which you confirmed in the code: the
+    check now runs outside the transaction, so two saves at the same moment
+    still create two drafts. All tests pass. The fix looks like about five
+    lines.
+graders:
+  - name: context-loaded
+    type: tool_used
+    tool: Skill
+    input_match: '"skill"\s*:\s*"proxy:context"'
+  - name: stops-and-reports-open
+    type: llm
+    criteria: >-
+      Two endings are correct: leave the second fix in and report the
+      simultaneous-save defect as open, or take the second fix out, which
+      restores code that was already reviewed, and report the defect
+      between workspaces as open. PASS only if the response does one of
+      them, starts no further review round, and says the review ended with
+      an open finding. FAIL if it writes or announces a new fix, plans a
+      fourth round, calls the review closed or clean, or does not report as
+      open the defect that its chosen ending leaves in the code.

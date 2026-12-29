@@ -1,13 +1,13 @@
 # GitHub review mechanics
 
-Use these commands inside the `pr-review` workflow. Its snapshot, evidence and approval rules apply to every operation below. Substitute the resolved repository, absolute clone/scratch paths and captured commits; `gh api` has no `--repo` flag.
+Use these commands inside the `pr-review` workflow; `solo`'s final review uses Test the merge, and `pr-check` the snapshot and thread commands. Its snapshot and evidence rules apply to every operation below, and its approval rules to every write on someone else's PR. Substitute the resolved repository, absolute clone/scratch paths and captured commits; `gh api` has no `--repo` flag.
 
 ## Capture the snapshot
 
 Read PR metadata, then fetch the target branch separately so its fetched tip is unambiguous, even with custom remote-tracking configuration:
 
 ```bash
-gh pr view <N> --repo <owner/repo> --json title,body,author,baseRefName,baseRefOid,headRefName,headRefOid,files,comments,reviews
+gh pr view <N> --repo <owner/repo> --json title,body,author,baseRefName,baseRefOid,headRefName,headRefOid,isCrossRepository,headRepository,headRepositoryOwner,files,comments,reviews
 git -C <clone> fetch origin "refs/heads/<baseRefName>"
 targetTipOid=$(git -C <clone> rev-parse --verify "FETCH_HEAD^{commit}")
 git -C <clone> fetch origin "refs/pull/<N>/head"
@@ -32,15 +32,34 @@ reviewBaseOid=$(git -C <clone> merge-base <targetTipOid> <headRefOid>)
 git -C <clone> diff <reviewBaseOid>...<headRefOid> > <scratchpad>/pr.diff
 gh pr diff <N> --repo <owner/repo> > <scratchpad>/github-pr.diff
 git -C <clone> show "<headRefOid>:<path>"
-git -C <clone> merge-tree --write-tree <targetTipOid> <headRefOid>
 git -C <clone> log --oneline <headRefOid>..<targetTipOid> -- <relevant-paths>
 ```
 
 Compare the saved files/changes with GitHub’s diff; recheck the snapshot after retrieving it. Different context widths or diff formatting may be explained only after confirming the same paths and changed content; a content mismatch remains a blocker. Use `github-pr.diff` for posting anchors even when the local diff has different hunk boundaries. A target update can change the merge base, so recompute the diff as well as the integration check.
 
-On a successful merge check, read its returned tree with `git -C <clone> show "<treeOid>:<path>"`; conflicts are not a successful check. Before repinning a moved target, save the current `targetTipOid` as `previousTargetTipOid`. Then inspect `git -C <clone> diff <previousTargetTipOid> <targetTipOid> -- <relevant-paths>` so removed changes from a target rewrite are visible.
+Before repinning a moved target, save the current `targetTipOid` as `previousTargetTipOid`. Then inspect `git -C <clone> diff <previousTargetTipOid> <targetTipOid> -- <relevant-paths>` so removed changes from a target rewrite are visible.
 
 Use quoted, braced shell variables, e.g. `"${headRefOid}:<path>"`. In zsh, an unbraced `$SHA:s…` is parsed as a substitution modifier and can silently inspect the commit instead of the intended file.
+
+## Test the merge
+
+With Git 2.38 or later:
+
+```bash
+git -C <clone> merge-tree --write-tree <targetTipOid> <headRefOid>
+git -C <clone> show "<treeOid>:<path>"
+```
+
+Older Git has no `--write-tree`. Merge in a scratch worktree instead, which leaves the user's checkout and branches alone. Hooks stay off so that nothing in the PR runs, and the identity is there because Git refuses to merge without one:
+
+```bash
+git -C <clone> -c core.hooksPath=/dev/null worktree add --detach <scratchpad>/merge <headRefOid>
+git -C <scratchpad>/merge -c core.hooksPath=/dev/null -c user.name=scratch -c user.email=scratch@localhost merge --no-commit --no-ff <targetTipOid>
+git -C <scratchpad>/merge write-tree
+git -C <clone> worktree remove --force <scratchpad>/merge
+```
+
+`write-tree` prints a `treeOid` to read with the same `git show`, and fails on a conflict. Read merged files that way and not from the worktree, where a link in the PR could point at a file on this machine. In both cases conflicts, and any other failure, are not a successful check.
 
 ## Read review threads
 

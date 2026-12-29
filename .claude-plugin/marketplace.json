@@ -7,7 +7,7 @@
     {
       "name": "proxy",
       "source": "./",
-      "description": "Spec to shipped, tested feature. Plan, implement, review, QA — all live in the main session, with you, approving twice: once on the build plan, once on the QA plan."
+      "description": "Spec to shipped, tested feature. Plan, implement, review, QA — all live in the main session. pair has you approve twice (build plan, QA plan); solo runs the same loop, makes the calls itself and ends with a fresh review of the whole change."
     }
   ],
   "description": "Luka's build loop for Claude Code — brainstorm, plan, implement, review, QA, all live in the main session."

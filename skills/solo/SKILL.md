@@ -31,9 +31,9 @@ Skip `pair`'s clarification procedure entirely. Resolve forks yourself:
 - Technical forks: take the option you would have recommended.
 - Product forks, including ones that change what the feature is or who it is for: decide using `philosophy.md` and `product-principles.md`, and take the reading closest to the request.
 - Anything the references already have a default for: use it.
-- Infra gaps from `pair`'s gap check: close repo-local ones yourself — test framework, logging setup, CI or deploy config committed to the repo. The infra stays its own plan-mode pass and its own PR, done first; then plan the feature on top of it. Session tooling and access are not infra gaps: installing tools on the machine, changing permissions, or adding hosting or external credentials still follow `docs/prerequisites.md` and need the user. Report them as a blocker under Implementation below.
+- Infra gaps from `pair`'s gap check: close repo-local ones yourself — test framework (for a feature, not for a bug fix alone), logging setup, CI or deploy config committed to the repo. The infra stays its own plan-mode pass with its own QA and final review, done first, and its own PR when the request asked for one; otherwise report it as a separate change; then plan the feature on top of it. Session tooling and access are not infra gaps: installing tools on the machine, changing permissions, or adding hosting or external credentials still follow `docs/prerequisites.md` and need the user. Report them as a blocker under Implementation below.
 
-Keep a running **Decisions made** list — one line each, with the reason. Mark the big ones (new module or API surface, schema migration, auth/billing/permissions, destructive data operations, product forks) so they stand out. It leads the final report.
+Keep a running **Decisions made** list — one line each, with the reason. Mark the big ones (new module or API surface, schema migration, auth/billing/permissions, destructive data operations, product forks) so they stand out. It goes in the final report and, through `pr-open`, in the PR.
 
 ## Self-review
 
@@ -47,25 +47,34 @@ Skip `plan-walkthrough`. Nobody is waiting to approve the plan, so the page has 
 
 The user may interrupt with a redirect at any point. Take it, adjust in place, continue autonomously from where you were. Do not switch to asking questions, do not restart from the top.
 
+- A steer that changes code gets its tests and QA cases too. Made during the final review, the next round reads it. With no round left, or after the review ended, it is reviewed alone, as a later change.
 - A steer never disarms the marker, in or out of plan mode. Do not re-invoke `proxy:solo` because of one.
 - A steer phrased as a question or an opinion ("should we keep this simpler?") is still a steer. Take it as one: adjust and continue. Do not invoke `proxy:brainstorm` for it. That skill ends solo, so the next plan would stop for approval; switch only when the user asks to brainstorm.
 - The user says stop while you are in plan mode → do not call `ExitPlanMode`. End the turn with one line: solo stays armed until they say "stop solo" or invoke `proxy:pair`.
 
 ## Implementation
 
-As `pair`, with zero questions. That includes the post-build review: a finding that needs a decision is yours to decide and log, never a question. There is no "one question for a genuinely big blocker" exception — make the call, log it, keep building. Only something you cannot do at all (missing credentials, a service you cannot reach) stops the run: leave the working tree as it is, and say what is partial and what is needed.
+As `pair`, with zero questions and one change of order: skip `pair`'s post-build review here. `solo` goes from green tests to QA, then has the whole change reviewed once. QA finds what reading does not, and the reviewers then read code that already works. `pair` reviews first only because its QA waits for the user. There is no "one question for a genuinely big blocker" exception — make the call, log it, keep building. Only something you cannot do at all (missing credentials, a service you cannot reach) stops the run: leave the working tree as it is, and say what is partial and what is needed.
 
 ## QA
 
-Invoke `proxy:qa-plan` as `pair` does. Two overrides for `qa-plan` itself:
+Once the tests are green, invoke `proxy:qa-plan` as `pair` does. Fix what it finds as **Making a fix** in `${CLAUDE_PLUGIN_ROOT}/references/review-process.md` says, then rerun the failed case and any case the fix touches. Two overrides for `qa-plan` itself:
 
 - No questions at all, including its "genuinely big blocker" clause.
-- Missing QA tooling never stops the run — the build is done. It goes under **Couldn't verify**; it never stops the run.
+- Missing QA tooling never stops the run. It goes under **Couldn't verify**, and the review still follows.
+
+## Final review
+
+After QA and before any PR, run the **Final review** in `${CLAUDE_PLUGIN_ROOT}/references/review-process.md`. It is the only code review of the run, so it always reads the whole change, QA fixes included, and is never skipped because QA passed. A finding that needs a decision is yours to decide and log, never a question. Keep QA's instance and data until it ends: its fixes rerun the QA cases they touch.
+
+Then `proxy:pr-open`, when the request asked for a PR. `pr-open` says how a PR with a finding still open goes out, and when an open security problem holds it back.
 
 ## Final report — one message
 
-1. **Decisions made** — the running list.
-2. **What changed** — files, behavior, tests added.
-3. **Review** — lenses run, blocking findings and how each was resolved, what was skipped and why.
-4. **QA** — exercised / passed / failed / couldn't verify, from `qa-plan`.
-5. **PRs** — links in merge order, when the request asked for them and `pr-open` ran.
+1. **Done** — what now works, in the user's terms. For UI work, the QA screenshots.
+2. **Not done** — anything asked for and missing, and any QA case that still fails or could not be verified, and any of QA, the final review or the requested PR that was skipped, with the reason. Also any bug fixed without a test, with the reason and how the fix was checked. "Nothing" when there is nothing.
+3. **Needs you** — every finding still open, with what would settle it, access only the user has, an open security problem. "Nothing" when there is nothing.
+4. **Decisions made** — the running list.
+5. **Left alone** — every other confirmed finding not fixed, blocking or not, with the reason, except trivial nits. Then each finding a lens called blocking that proved wrong, as "checked, not a bug", with how it was checked. Last, any check the review suggests against a repeated mistake.
+6. **PRs** — links in merge order, when `pr-open` ran.
+7. **What changed, Review, QA** — a line each: files and tests; lenses and rounds run and how the final review ended; exercised, passed, failed, couldn't verify. More only where something failed.

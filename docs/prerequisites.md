@@ -12,18 +12,18 @@ When reporting this blocker, identify the missing capabilities and how to restor
 
 Follow `pair`'s infra-gap procedure, including explicit user overrides, for missing project infrastructure. Follow `qa-plan`'s reporting rules for cases it cannot exercise.
 
-`proxy:solo` has the same requirements plus `jq` or `python3` on the machine. Its approvals are answered by the plugin's hooks rather than by the user (invoking the skill arms a per-session marker; `ExitPlanMode` is approved and `AskUserQuestion` is denied while it exists), but the plan-mode tools must still exist and the hooks must be loaded; when they are not, the normal approval dialog appears and the run waits for it. A non-interactive session blocks `solo` exactly as it blocks `pair`.
+`proxy:solo` has the same requirements plus `jq` or `python3` on the machine, and read access to fetch the target branch for its final review; without it the review runs against the last fetched target and says so. Its approvals are answered by the plugin's hooks rather than by the user (invoking the skill arms a per-session marker; `ExitPlanMode` is approved and `AskUserQuestion` is denied while it exists), but the plan-mode tools must still exist and the hooks must be loaded; when they are not, the normal approval dialog appears and the run waits for it. A non-interactive session blocks `solo` exactly as it blocks `pair`.
 
 ## PR review
 
 `proxy:pr-review` requires:
 
-- Git with `merge-tree --write-tree` support and an existing local clone of the PR's repository, either in the current directory or a child directory, with network access to fetch its target branch and head. Review the captured commits without changing the current branch, worktrees or uncommitted files; Git objects/fetch metadata and scratch files may be written locally.
-- GitHub CLI (`gh`) authenticated to an account that can read the PR and repository. Posting also needs permission to submit reviews/comments; read access alone is enough to prepare a draft.
+- Git and an existing local clone of the PR's repository, either in the current directory or a child directory, with network access to fetch its target branch and head. On Git older than 2.38 the merge is tested in a scratch worktree. Review the captured commits without changing the current branch, existing worktrees or uncommitted files; Git objects/fetch metadata and scratch files may be written locally.
+- GitHub CLI (`gh`) authenticated to an account that can read the PR and repository. Posting also needs permission to submit reviews/comments; read access alone is enough to prepare a draft. Fixing the user's own PR needs permission to push its branch and edit its description, and the repository's development and test tooling.
 - The advisor agents listed in `pr-review` available, and Claude Code's bundled `code-review` skill available through the Skill tool. Use a local review without `--fix`, `--comment` or `--post`; see [local code review](https://code.claude.com/docs/en/code-review#review-a-diff-locally).
 - Existing Python or another JSON-capable runtime to build a posting payload safely. This is needed for posting, not for gathering or drafting.
 
-If a gathering or review capability is unavailable, report it before claiming a complete review. Missing posting access does not block a local draft. Do not install tools, change permissions or substitute a cloud/posting review automatically. An explicit user go-ahead is required before any GitHub write, including creating a pending review or a standalone file-level comment.
+If a gathering or review capability is unavailable, report it before claiming a complete review. Missing posting access does not block a local draft. Do not install tools, change permissions or substitute a cloud/posting review automatically. An explicit user go-ahead is required before any GitHub write, including creating a pending review or a standalone file-level comment, and pushing fixes to the user's own PR.
 
 During setup, install the updated plugin as a unit: `pr-review`, its GitHub reference and these requirements ship together. After verifying the replacement is available, users with the legacy standalone `proxy-review-pr` skill should retire it from `~/.claude/skills/` to avoid competing triggers. This is a separate setup task, not permission to install or remove skills during a review.
 
