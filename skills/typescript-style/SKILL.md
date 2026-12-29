@@ -12,7 +12,8 @@ and nothing that doesn't earn its place. Make each block's decision and reason c
 reading top to bottom. These conventions are distilled from the Decentrl codebase.
 
 **Match the repo you're in first.** If the project already has a formatter, lint rules or a clear
-house pattern, follow it; apply this style where the repo has no opinion. Formatting itself
+house pattern, follow it; apply this style where the repo has no opinion. Where this style differs from the
+general references, such as returned codes for expected refusals, this style wins for TypeScript. Formatting itself
 (tabs, width 100, single quotes, semicolons, trailing commas) belongs to the formatter, not to
 you: run it.
 

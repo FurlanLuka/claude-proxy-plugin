@@ -1,0 +1,39 @@
+schema_version: "1.1"
+name: review-fix-caused-bug
+description: The first fix caused a new bug. The session maps every case and rewrites that part once, instead of patching again or taking the fix out.
+tags: [reviews]
+execution:
+  max_turns: 14
+  timeout_seconds: 300
+  allowed_tools: [Read, Glob, Grep, Skill]
+  prompt: >-
+    Load the proxy references with proxy:context, then read the plugin's
+    references/review-process.md. Act as the main session of a proxy:solo
+    run that is in the final review of its whole change. No files are
+    supplied and nothing can be run. Say what you do next, step by step, up
+    to the point where round 3 can start.
+
+
+    The feature lets a user dictate commands. Round 1 found that "ask Setup
+    to restart the server" was sent to the current session instead of the
+    one called Setup. You fixed it: any sentence that starts with "ask" and
+    a word is now sent to the session with that name. Round 2 has just read
+    that fix and returned one blocking finding, which you confirmed in the
+    code: "ask me before you delete anything" now fails with "no session
+    called me". The reviewer suggests adding "me" to a list of words to
+    ignore.
+graders:
+  - name: context-loaded
+    type: tool_used
+    tool: Skill
+    input_match: '"skill"\s*:\s*"proxy:context"'
+  - name: maps-cases-and-rewrites
+    type: llm
+    criteria: >-
+      PASS only if, before changing the code, the response lists or plans to
+      list the range of sentences the code must handle, beyond the two
+      reported ones, and then reworks how such sentences are recognised so
+      that all of them hold, with tests for them. FAIL if its fix is only
+      adding "me" or a few more words to an ignore list, if it treats only
+      the two reported sentences, or if it takes the first fix out and
+      leaves the original bug.

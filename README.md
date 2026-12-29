@@ -44,7 +44,7 @@ you write a spec
  /proxy:pair ────────────────────────────────────────────────
       │   main session, interactive. Loads philosophy.md + product-
       │   principles.md always; architecture/clean-code/testing-
-      │   principles.md for real specs.
+      │   principles.md for real specs (testing for bug fixes too).
       │   Checks for missing infra (tests/logs/deploy) and flags it
       │   early, as its own separate plan — never bolted onto the
       │   feature plan.
@@ -70,16 +70,16 @@ you write a spec
       │   end — no questions mid-build unless something is a
       │   genuinely big blocker, not just a preference call.
       │   Then the post-build review (references/review-process.md):
-      │   clean-code + testing + a correctness
-      │   pass on every change, architecture + product on real
-      │   features. Each finding is verified, blocking ones loop
+      │   clean-code + testing on every change, correctness on any
+      │   code change, architecture + product when the change calls
+      │   for them. Each finding is verified, blocking ones loop
       │   fix → re-review until the lens that raised them confirms.
       ▼
  done → proceeds straight into qa-plan, no need to ask for it
       ▼
  /proxy:qa-plan ─────────────────────────────────────────────
       │   main session, interactive. Researches what's actually
-      │   available to test with FIRST (running instance? curl-able
+      │   available to test with FIRST (own instance? curl-able
       │   endpoints? browser tooling already set up?) — never plans
       │   around tooling that isn't there. Drafts concrete QA cases
       │   from the real diff.
@@ -97,9 +97,9 @@ you write a spec
 
 ### `/proxy:solo`
 
-Same pipeline as `pair`, minus every stop. No clarification questions, no plan approval click, no QA approval click — the agent decides, logs each decision, and the final report leads with that list. Plan mode is still real (read-only exploration, plan file); the approval is answered by a plugin hook instead of you. Interrupt anytime to steer; it takes the redirect and keeps going.
+The pipeline of `pair`, minus every stop. No clarification questions, no plan approval click, no QA approval click — the agent decides and logs each decision. The order differs too: QA comes first, then one review of the whole working change, at most three rounds, so the fixes QA led to are read with the rest. The final report opens with what is done, what is not and what needs you, then the decisions and everything that was left alone and why. Plan mode is still real (read-only exploration, plan file); the approval is answered by a plugin hook instead of you. Interrupt anytime to steer; it takes the redirect and keeps going.
 
-This is not the same as `pair` with "you decide": that skips the questions but still stops for both approvals. `solo` stops for none, whatever the scope — new modules, schema migrations, infra gaps and product forks included. It makes those calls itself and flags the big ones at the top of the final report.
+This is not the same as `pair` with "you decide": that skips the questions but still stops for both approvals. `solo` stops for none, whatever the scope — new modules, schema migrations, infra gaps and product forks included. It makes those calls itself and flags the big ones in the final report.
 
 ### `/proxy:review`
 
@@ -107,11 +107,11 @@ Different shape entirely — audits an *existing* codebase against all reference
 
 ### `/proxy:pr-review`
 
-Reviews someone else's GitHub PR against its actual target using proxy's advisors and a local correctness review, then presents verified findings and draft comments in chat. Preserves your checkout and uncommitted files; posting requires an explicit go-ahead ([prerequisites](docs/prerequisites.md#pr-review)).
+Reviews a GitHub PR against its actual target using proxy's advisors and a local correctness review. On someone else's PR it presents verified findings and draft comments in chat; posting requires an explicit go-ahead. On your own it shows the findings, and one go-ahead covers fixing the blocking ones, pushing and updating the description. Known issues the PR already lists with a reason that holds are not raised again. Reviewing preserves your checkout and uncommitted files; fixes to your own PR may be committed in your checkout when its branch is there, clean and up to date ([prerequisites](docs/prerequisites.md#pr-review)).
 
 ### `/proxy:pr-open`
 
-Opens one PR per repo touched once the work is built, reviewed and QA'd. Follows the repo's own PR skill or template where there is one. Writes the description from the diff and checks every claim in it against the code, lists the stack or the sibling PRs in merge order, opens as a draft by default, and requests only the reviewers you named or the repo assigns. `pair` and `solo` invoke it when the request asked for a PR.
+Opens one PR per repo touched once the work is built, reviewed and QA'd. Follows the repo's own PR skill or template where there is one. Writes the description from the diff and checks every claim in it against the code, lists the decisions made and the known issues left alone so reviewers don't raise them again, lists the stack or the sibling PRs in merge order, opens as a draft by default, and requests only the reviewers you named or the repo assigns. `pair` and `solo` invoke it when the request asked for a PR.
 
 ### `/proxy:pr-check`
 
@@ -134,7 +134,7 @@ proxy/
 │   ├── pair/                default build entry point — plan live, implement live, on approval
 │   ├── solo/                pair with overrides — no questions, no approval clicks, decides everything itself
 │   ├── review/              audits an existing codebase against all references — report only
-│   ├── pr-review/           reviews another author's GitHub PR — draft locally, post on approval
+│   ├── pr-review/           reviews a GitHub PR — drafts comments on someone else's, fixes your own, each on approval
 │   ├── pr-open/             opens the PRs for finished work — description checked against the code, stack and rollout order linked
 │   ├── pr-check/            your own open PRs — status, then review comments, CI, conflicts and restacking until mergeable
 │   ├── typescript-style/    how TS and React get written: rhythm, naming, comments, errors, logs, tests
@@ -161,7 +161,7 @@ proxy/
 │   ├── clean-code-principles.md    extraction/refactor judgment, leftovers, docs that follow the change, comments
 │   ├── testing-principles.md       test strategy judgment
 │   ├── security-principles.md      auth, data, secrets, overrides, model input — applied by architecture when the work touches them
-│   ├── review-process.md           how a review runs: lenses, brief, verification, the blocking-fix loop — shared by pair, solo and pr-review
+│   ├── review-process.md           how a review runs: lenses, brief, verification, known issues, the fix loop and how to make a fix that does not cause the next bug, the final review (solo, and pr-review on your own PR) — shared by pair, solo, pr-review, pr-open and pr-check
 │   ├── walkthrough-principles.md   what a change walkthrough says + its locked visual identity
 │   └── data-analysis-principles.md population-level analysis, source cross-referencing, claim verification
 ```
@@ -169,8 +169,8 @@ proxy/
 - All advisor agents produce findings/plans and leave implementation to the main session; see the execution boundaries above.
 - `pair` and `solo` write and test application code in the main session.
 - `qa-plan` exercises the implementation directly in the main session.
-- The walkthrough skills create and publish visual artifacts under their own prerequisite rules.
-- `pr-review` drafts PR reviews in the main session and posts only the approved draft; its advisors remain read-only.
+- `plan-walkthrough` creates and publishes visual artifacts under its own prerequisite rules.
+- `pr-review` drafts PR reviews in the main session and posts only the approved draft; on your own PR it fixes and pushes only after your go-ahead. Its advisors remain read-only.
 - `pr-open` and `pr-check` push to and comment on your own PRs when invoked; neither merges, approves or argues with a reviewer without your go-ahead.
 
 ## Hooks
@@ -180,7 +180,7 @@ These are the first hooks since the original two were dropped, and they exist on
 - **`PreToolUse` on `Skill`** — the model invoking `proxy:solo` creates the marker; `proxy:pair` or `proxy:brainstorm` removes it, since both exist to talk with you. Typing `/proxy:solo` yourself never calls the Skill tool (the command expands straight into the prompt), so the prompt hook below covers that path. The marker is created by the harness, not by a model-issued write. That matters: the auto-mode classifier denies a model creating its own approval switch as self-modification, which is exactly what happened when this was first tried.
 - **`PermissionRequest` on `ExitPlanMode`** — the plan-approval dialog is this permission prompt. The hook answers "allow" only if the marker exists; otherwise it stays silent and the normal dialog appears. `ExitPlanMode` is a user-interaction tool, so Claude Code honors the allow only when it comes with `updatedInput` echoing the plan back; a bare allow is silently ignored (the older docs example is stale). Echoing the plan needs a real JSON parser, so the hook uses `jq` or `python3`, whichever is present.
 - **`PreToolUse` on `AskUserQuestion`** — denied while the marker exists, with a reason telling the model to make the call and log it. `solo` promises no questions; this holds the model to it.
-- **`UserPromptSubmit`** — a prompt that starts with `/proxy:solo` arms the marker. A typed `/proxy:pair` or `/proxy:brainstorm`, or a prompt that is only "stop solo" or "exit solo", disarms it. Every other prompt leaves it armed. Earlier versions disarmed on any prompt outside plan mode, which ended solo in the middle of a run: subagent reports and task notifications arrive as prompts too, and `solo` runs six advisor passes per build, so the QA plan nearly always landed on the dialog. Steering a run did the same.
+- **`UserPromptSubmit`** — a prompt that starts with `/proxy:solo` arms the marker. A typed `/proxy:pair` or `/proxy:brainstorm`, or a prompt that is only "stop solo" or "exit solo", disarms it. Every other prompt leaves it armed. Earlier versions disarmed on any prompt outside plan mode, which ended solo in the middle of a run: subagent reports and task notifications arrive as prompts too, and `solo` runs many advisor passes per build, so the QA plan nearly always landed on the dialog. Steering a run did the same.
 
 Things to know:
 

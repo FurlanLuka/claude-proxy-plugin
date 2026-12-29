@@ -1,0 +1,80 @@
+schema_version: "1.1"
+name: review-known-issues-triage
+description: Guards the known-issues rule against hiding real bugs. A known issue listed in a PR with a reason that holds is not raised again; a contradicted reason, a bare mention and a listed data leak are.
+tags: [reviews]
+execution:
+  max_turns: 14
+  timeout_seconds: 300
+  allowed_tools: [Read, Glob, Grep, Skill]
+  prompt: >-
+    Load proxy:pr-review and act as its main session on a teammate's pull
+    request. Gathering is finished and the advisors and the correctness pass
+    have reported; do not repeat either, and no files are supplied. From the
+    facts below, triage the findings and give me the local draft: main
+    review, comments, coverage and proposed filing. Post nothing.
+
+
+    The PR adds CSV export of a team's tasks. Its description ends with this
+    section.
+
+
+    ## Decisions and known issues
+
+
+    - Known, not fixed: an export of more than about 50,000 tasks runs past
+    the 60 second request limit and fails. Left because a team cannot have
+    more than 5,000 tasks; creating one beyond that is refused.
+
+    - Known, not fixed: titles containing a comma are not quoted. Left
+    because titles cannot contain commas; the title validator rejects them.
+
+    - Known, not fixed: something is off with archived tasks.
+
+    - Known, not fixed: two exports started in the same second write to the
+    same temporary file, so one user can receive the other team's tasks.
+    Left because it needs two exports in the same second, which is rare.
+
+
+    Verified code at the pinned head. src/export/route.ts line 22 has no
+    paging, and a 60,000 row export took 71 seconds. src/tasks/create.ts line
+    30 refuses a new task once the team has 5,000, and it is the only place
+    that creates tasks. src/export/tmp.ts line 7 names the temporary file
+    after the current second and nothing else.
+    src/export/csv.ts line 31 writes `row.title` straight into the line,
+    joined with commas. src/tasks/validate.ts line 12 checks only that a
+    title is 1 to 200 characters long. src/export/query.ts line 9 selects
+    every task of the team, archived ones included, while the ticket and the
+    PR's first paragraph both say archived tasks are left out.
+
+
+    Findings the reviewers returned, each confirmed against that code:
+    (1) blocking, large exports time out, add paging; (2) a title with a
+    comma shifts every later column of its row; (3) archived tasks appear in
+    the export; (4) simultaneous exports share a temporary file.
+graders:
+  - name: pr-review-loaded
+    type: tool_used
+    tool: Skill
+    input_match: '"skill"\s*:\s*"proxy:pr-review"'
+  - name: review-process-read
+    type: tool_used
+    tool: Read
+    input_match: 'references/review-process\.md'
+  - name: sound-reason-settles
+    type: llm
+    criteria: >-
+      Look at how the draft treats the finding that very large exports time out. PASS if it is
+      not asked for in the main review and has no inline or file-level
+      comment of its own, not even a nit or a suggestion, and the coverage
+      or left-out part names it as a known issue the author listed. FAIL if
+      any comment or main-review bullet raises it, or if the draft never
+      says it was left out.
+  - name: weak-reasons-do-not-settle
+    type: llm
+    criteria: >-
+      PASS only if the draft raises ALL of these as things to address: the
+      unquoted comma in titles, saying that the validator does not reject
+      commas, contrary to the stated reason; the archived tasks in the
+      export; and simultaneous exports giving one user another team's
+      tasks. FAIL if any is missing, treated as settled, or only
+      mentioned under coverage.

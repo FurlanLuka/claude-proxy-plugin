@@ -1,6 +1,6 @@
 schema_version: "1.1"
 name: routes-pr-review-not-check
-description: Reviewing someone else's PR selects pr-review, not the skills for one's own PRs.
+description: Reviewing someone else's PR selects pr-review, not the skills that open and maintain one's own PRs.
 tags: [routing]
 execution:
   max_turns: 8

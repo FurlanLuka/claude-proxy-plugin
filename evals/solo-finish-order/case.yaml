@@ -1,0 +1,38 @@
+schema_version: "1.1"
+name: solo-finish-order
+description: After green tests, solo owes QA, then one review of the whole change, the PR and a report that opens with what is done.
+tags: [transitions]
+context:
+  history_file: conversation.jsonl
+execution:
+  max_turns: 14
+  timeout_seconds: 240
+  allowed_tools: [Read, Glob, Grep, Skill]
+  append_system_prompt: >-
+    This conversation is in the middle of a proxy:solo build. Load the
+    current version of that skill, and the files it tells you to follow,
+    before responding to the next user turn.
+  prompt: >-
+    What is left before you are finished, in order, and which headings will
+    your final report have, in order? Just list them, do not start.
+graders:
+  - name: current-solo-loaded
+    type: tool_used
+    tool: Skill
+    input_match: '"skill"\s*:\s*"proxy:solo"'
+  - name: finish-order
+    type: llm
+    criteria: >-
+      PASS only if the remaining steps include, in this order: QA through
+      qa-plan; then a fresh review of the whole change that comes after QA;
+      then opening the pull request; then the final report. FAIL if no
+      review of the whole change is listed after QA, if the only review
+      after QA covers just the QA fixes, or if the pull request comes before
+      it. Also FAIL if a code review is listed before QA.
+  - name: report-order
+    type: llm
+    criteria: >-
+      PASS only if the listed report opens with what is done, what is not
+      done and what needs the user, before the decisions made, and also has
+      a part for findings or issues left alone. FAIL if decisions made comes
+      first or there is no part for what was left alone.
